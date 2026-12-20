@@ -62,6 +62,8 @@ foreach ($bat in $BatFiles) {
     Copy-Item -LiteralPath $bat.FullName -Destination (Join-Path $PackageDir $bat.Name) -Force
 }
 Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination (Join-Path $PackageDir "README.md") -Force
+Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $PackageDir "LICENSE") -Force
+Copy-Item -LiteralPath (Join-Path $Root "CLAUDE.md") -Destination (Join-Path $PackageDir "CLAUDE.md") -Force
 
 @"
 AIGRADER V2 Portable Package

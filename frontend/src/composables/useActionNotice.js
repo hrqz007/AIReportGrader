@@ -1,6 +1,6 @@
-import { reactive } from 'vue'
+import { onScopeDispose, reactive } from 'vue'
 
-export function useActionNotice(defaultDuration = 10000) {
+export function useActionNotice(defaultDuration = 20000) {
   const actionNotice = reactive({
     type: 'success',
     text: '',
@@ -38,5 +38,6 @@ export function useActionNotice(defaultDuration = 10000) {
     }
   }
 
+  onScopeDispose(clearNotice)
   return { actionNotice, showNotice, clearNotice }
 }

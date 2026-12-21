@@ -1,15 +1,24 @@
 <template>
   <el-container class="app-shell">
-    <el-aside width="264px" class="app-sidebar">
+    <component
+      :is="isMobile ? ElDrawer : ElAside"
+      v-bind="sidebarProps"
+      class="app-sidebar"
+      :class="{ 'is-collapsed': collapsed && !isMobile }"
+      @update:model-value="drawerOpen = $event"
+    >
       <div class="brand">
-        <div class="brand-mark">实</div>
-        <div>
+        <img class="brand-mark" src="/favicon.png" alt="实验智评" width="36" height="36" />
+        <div v-if="!collapsed || isMobile" class="brand-copy">
           <div class="brand-title">实验智评</div>
           <div class="brand-subtitle">课程实验报告智能评阅系统</div>
         </div>
+        <el-tooltip v-if="isMobile" content="关闭导航" placement="bottom">
+          <el-button class="navigation-toggle" text :icon="Close" aria-label="关闭导航" @click="drawerOpen = false" />
+        </el-tooltip>
       </div>
 
-      <el-menu router :default-active="$route.path" class="sidebar-menu">
+      <el-menu router :default-active="$route.path" :collapse="collapsed && !isMobile" :collapse-transition="false" class="sidebar-menu" aria-label="主导航">
         <el-menu-item index="/">
           <el-icon><DataBoard /></el-icon>
           <span>工作台</span>
@@ -61,15 +70,25 @@
 
       <div class="sidebar-footer">
         <div class="runtime-dot"></div>
-        <span>本地单机运行</span>
+        <span v-if="!collapsed || isMobile">本地单机运行</span>
       </div>
-    </el-aside>
+    </component>
 
     <el-container class="content-shell">
       <el-header class="app-header">
+        <el-tooltip :content="navigationLabel" placement="bottom">
+          <el-button
+            class="navigation-toggle"
+            text
+            :icon="isMobile ? Menu : (collapsed ? Expand : Fold)"
+            :aria-label="navigationLabel"
+            :aria-expanded="isMobile ? drawerOpen : !collapsed"
+            @click="toggleNavigation"
+          />
+        </el-tooltip>
         <div class="header-title-block">
           <div class="header-title">{{ $route.meta.title || '实验智评' }}</div>
-          <div class="header-subtitle">
+          <div v-if="$route.path !== '/'" class="header-subtitle">
             {{ $route.meta.description || '面向高校课程实验报告的智能评阅系统' }}
           </div>
         </div>
@@ -79,6 +98,7 @@
       </el-header>
 
       <el-main class="app-main">
+        <AutomaticBackupAlert />
         <router-view />
       </el-main>
 
@@ -96,8 +116,33 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
-import { Collection, DataBoard, Memo, Operation, Setting } from '@element-plus/icons-vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { ElAside, ElDrawer } from 'element-plus'
+import { Close, Collection, DataBoard, Expand, Fold, Memo, Menu, Operation, Setting } from '@element-plus/icons-vue'
+import AutomaticBackupAlert from '@/components/AutomaticBackupAlert.vue'
+
+const route = useRoute()
+const mobileQuery = window.matchMedia('(max-width: 800px)')
+const isMobile = ref(mobileQuery.matches)
+const collapsed = ref(false)
+const drawerOpen = ref(false)
+const navigationLabel = computed(() => isMobile.value ? '打开导航' : (collapsed.value ? '展开导航' : '收起导航'))
+const sidebarProps = computed(() => isMobile.value
+  ? { modelValue: drawerOpen.value, direction: 'ltr', size: 'min(288px, 88vw)', withHeader: false, title: '主导航' }
+  : { width: collapsed.value ? '72px' : '248px' })
+
+function toggleNavigation() {
+  if (isMobile.value) drawerOpen.value = !drawerOpen.value
+  else collapsed.value = !collapsed.value
+}
+
+function updateViewport(event) {
+  isMobile.value = event.matches
+  drawerOpen.value = false
+}
+
+watch(() => route.fullPath, () => { drawerOpen.value = false })
 
 const globalApiError = ref('')
 let globalApiErrorTimer = null
@@ -111,10 +156,12 @@ function handleApiError(event) {
 }
 
 onMounted(() => {
+  mobileQuery.addEventListener('change', updateViewport)
   window.addEventListener('app-api-error', handleApiError)
 })
 
 onUnmounted(() => {
+  mobileQuery.removeEventListener('change', updateViewport)
   window.removeEventListener('app-api-error', handleApiError)
   if (globalApiErrorTimer) window.clearTimeout(globalApiErrorTimer)
 })

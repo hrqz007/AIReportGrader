@@ -107,6 +107,7 @@ def _convert_with_soffice(path: Path, cached_pdf: Path, converter: str) -> None:
         completed = subprocess.run(
             [
                 converter,
+                f"-env:UserInstallation={(tmp_dir / 'profile').as_uri()}",
                 "--headless",
                 "--nologo",
                 "--nofirststartwizard",
@@ -118,6 +119,9 @@ def _convert_with_soffice(path: Path, cached_pdf: Path, converter: str) -> None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             timeout=90,
             check=False,
         )
@@ -374,7 +378,7 @@ def _wrap_pdf_page(pdf_url: str) -> str:
       </style>
     </head>
     <body>
-      <div class="preview-header">已使用本机 Office/LibreOffice 转换为 PDF 预览，版式通常更接近原始 Word 报告。</div>
+      <div class="preview-header">报告 PDF 预览</div>
       <iframe class="pdf-frame" src="{safe_url}"></iframe>
     </body>
     </html>

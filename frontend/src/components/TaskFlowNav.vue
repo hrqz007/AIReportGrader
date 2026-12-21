@@ -44,7 +44,7 @@ function go(path) {
 <style scoped>
 .task-flow-nav {
   border-color: #cfe8f7;
-  background: linear-gradient(135deg, #f2fbff, #ffffff);
+  background: #fff;
 }
 
 .flow-layout {
@@ -87,6 +87,10 @@ function go(path) {
   .flow-actions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
   }
+
+  .flow-actions::before, .flow-actions::after { display: none; }
+  .flow-actions :deep(.el-button) { margin: 0; border-radius: 6px; border: 1px solid var(--el-button-border-color); }
 }
 </style>

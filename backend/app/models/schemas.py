@@ -142,11 +142,11 @@ class AIProviderUpdate(BaseModel):
 
 
 class ReviewScoreItem(BaseModel):
-    rubric_item_id: int | None = None
+    rubric_item_id: int = Field(gt=0, strict=True)
     item_name: str = ""
-    max_score: float = 0
-    ai_score: float = 0
-    teacher_score: float = 0
+    max_score: float = Field(default=0, allow_inf_nan=False)
+    ai_score: float = Field(default=0, allow_inf_nan=False)
+    teacher_score: float = Field(ge=0, allow_inf_nan=False, strict=True)
     teacher_comment: str | None = None
     deduction_reason: str | None = None
     confidence: str | None = None
@@ -154,7 +154,11 @@ class ReviewScoreItem(BaseModel):
 
 
 class ReviewSave(BaseModel):
-    score_rows: list[ReviewScoreItem]
+    score_rows: list[ReviewScoreItem] = Field(min_length=1)
     overall_comment: str | None = None
     reviewer_name: str | None = None
     mark_completed: bool = True
+    expected_revision: int | None = Field(default=None, ge=0, strict=True)
+    expected_ai_scored_at: str | None = None
+    expected_updated_at: str | None = None
+    expected_ai_fingerprint: str | None = None

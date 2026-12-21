@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from app.db.database import execute, fetch_all, fetch_one, get_connection
+import math
+
+from app.db.database import fetch_all, fetch_one, get_connection
+from app.services.experiment_service import assert_scoring_spec_editable
 
 
 COMMON_REPORT_RUBRIC_TEMPLATE = [
@@ -72,8 +75,8 @@ def _score(value: float | int | str) -> float:
         score = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError("满分必须是数字。") from exc
-    if score <= 0:
-        raise ValueError("满分必须大于 0。")
+    if not math.isfinite(score) or score <= 0:
+        raise ValueError("满分必须是大于 0 的有限数字。")
     return score
 
 
@@ -105,25 +108,29 @@ def create_rubric_item(
     item_name = _required(item_name, "评分项名称")
     score = _score(max_score)
     desc = _optional(description)
-    return execute(
-        """
-        INSERT INTO rubric_items (
-            experiment_id, item_name, item_description, description, deduction_rules,
-            max_score, requires_review, sort_order
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        assert_scoring_spec_editable(experiment_id, conn=conn)
+        cursor = conn.execute(
+            """
+            INSERT INTO rubric_items (
+                experiment_id, item_name, item_description, description, deduction_rules,
+                max_score, requires_review, sort_order
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                experiment_id,
+                item_name,
+                desc,
+                desc,
+                _optional(deduction_rules),
+                score,
+                int(requires_review),
+                int(sort_order or 0),
+            ),
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            experiment_id,
-            item_name,
-            desc,
-            desc,
-            _optional(deduction_rules),
-            score,
-            int(requires_review),
-            int(sort_order or 0),
-        ),
-    )
+        return int(cursor.lastrowid)
 
 
 def update_rubric_item(
@@ -135,58 +142,62 @@ def update_rubric_item(
     requires_review: bool = False,
     sort_order: int = 0,
 ) -> None:
-    if get_rubric_item(item_id) is None:
-        raise ValueError("未找到评分项。")
     item_name = _required(item_name, "评分项名称")
     score = _score(max_score)
     desc = _optional(description)
-    execute(
-        """
-        UPDATE rubric_items
-        SET item_name = ?,
-            item_description = ?,
-            description = ?,
-            deduction_rules = ?,
-            max_score = ?,
-            requires_review = ?,
-            sort_order = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-        """,
-        (
-            item_name,
-            desc,
-            desc,
-            _optional(deduction_rules),
-            score,
-            int(requires_review),
-            int(sort_order or 0),
-            item_id,
-        ),
-    )
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        item = conn.execute("SELECT experiment_id FROM rubric_items WHERE id = ?", (item_id,)).fetchone()
+        if item is None:
+            raise ValueError("未找到评分项。")
+        assert_scoring_spec_editable(int(item["experiment_id"]), conn=conn)
+        conn.execute(
+            """
+            UPDATE rubric_items
+            SET item_name = ?,
+                item_description = ?,
+                description = ?,
+                deduction_rules = ?,
+                max_score = ?,
+                requires_review = ?,
+                sort_order = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (
+                item_name,
+                desc,
+                desc,
+                _optional(deduction_rules),
+                score,
+                int(requires_review),
+                int(sort_order or 0),
+                item_id,
+            ),
+        )
 
 
 def delete_rubric_item(item_id: int) -> None:
-    item = get_rubric_item(item_id)
-    if item is None:
-        raise ValueError("未找到评分项。")
-    ai_score_count = fetch_one("SELECT COUNT(*) AS count FROM ai_scores WHERE rubric_item_id = ?", (item_id,))
-    task_count = fetch_one(
-        """
-        SELECT COUNT(*) AS count
-        FROM grading_tasks
-        WHERE experiment_id = ?
-        """,
-        (item.get("experiment_id"),),
-    )
-    blocking = []
-    if int((task_count or {}).get("count") or 0) > 0:
-        blocking.append(f"关联批改任务 {int((task_count or {}).get('count') or 0)} 个")
-    if int((ai_score_count or {}).get("count") or 0) > 0:
-        blocking.append(f"AI 分项评分 {int((ai_score_count or {}).get('count') or 0)} 条")
-    if blocking:
-        raise ValueError("该评分项已有后续评分数据或批改任务引用，不能直接删除：" + "、".join(blocking) + "。")
-    execute("DELETE FROM rubric_items WHERE id = ?", (item_id,))
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        item = conn.execute("SELECT experiment_id FROM rubric_items WHERE id = ?", (item_id,)).fetchone()
+        if item is None:
+            raise ValueError("未找到评分项。")
+        assert_scoring_spec_editable(int(item["experiment_id"]), conn=conn)
+        ai_score_count = conn.execute(
+            "SELECT COUNT(*) AS count FROM ai_scores WHERE rubric_item_id = ?", (item_id,),
+        ).fetchone()["count"]
+        task_count = conn.execute(
+            "SELECT COUNT(*) AS count FROM grading_tasks WHERE experiment_id = ?", (item["experiment_id"],),
+        ).fetchone()["count"]
+        blocking = []
+        if task_count > 0:
+            blocking.append(f"关联批改任务 {task_count} 个")
+        if ai_score_count > 0:
+            blocking.append(f"AI 分项评分 {ai_score_count} 条")
+        if blocking:
+            raise ValueError("该评分项已有后续评分数据或批改任务引用，不能直接删除：" + "、".join(blocking) + "。")
+        conn.execute("DELETE FROM rubric_items WHERE id = ?", (item_id,))
 
 
 def get_total_score(experiment_id: int) -> float:
@@ -195,9 +206,11 @@ def get_total_score(experiment_id: int) -> float:
 
 
 def create_common_report_rubric_template(experiment_id: int) -> int:
-    if list_rubric_items(experiment_id):
-        raise ValueError("当前实验任务已有评分项。如需使用模板，请先删除现有评分项。")
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        assert_scoring_spec_editable(experiment_id, conn=conn)
+        if conn.execute("SELECT id FROM rubric_items WHERE experiment_id = ? LIMIT 1", (experiment_id,)).fetchone():
+            raise ValueError("当前实验任务已有评分项。如需使用模板，请先删除现有评分项。")
         for item in COMMON_REPORT_RUBRIC_TEMPLATE:
             desc = item["description"]
             conn.execute(

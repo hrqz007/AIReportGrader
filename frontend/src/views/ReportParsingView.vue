@@ -12,6 +12,7 @@
         <GradingTaskSelectPanel
           description="先按学期、课程、教学班和实验任务缩小范围，再选择需要解析和脱敏的批改任务。默认只显示进行中的任务。"
           :initial-task-id="route.query.task_id"
+          :disabled="busy"
           @change="selectTask"
         />
       </el-tab-pane>
@@ -62,10 +63,10 @@
       </div>
 
       <div class="button-row">
-        <el-button type="primary" :loading="parsing" :disabled="parseSummary.matched === 0" @click="parseTask(false)">
+        <el-button type="primary" :loading="parsing" :disabled="busy || loadingSubmissions || parseSummary.matched === 0" @click="parseTask(false)">
           批量解析可处理报告
         </el-button>
-        <el-button :loading="parsing" :disabled="parseSummary.matched === 0" @click="parseTask(true)">
+        <el-button :loading="parsing" :disabled="busy || loadingSubmissions || parseSummary.matched === 0" @click="parseTask(true)">
           重新解析已匹配报告
         </el-button>
       </div>
@@ -90,7 +91,7 @@
             <strong>提交记录解析状态</strong>
             <div class="muted">点击任意行查看原始文本摘要、脱敏文本摘要和图片路径列表。</div>
           </div>
-          <el-button :loading="loadingSubmissions" @click="refreshTaskData">刷新列表</el-button>
+          <el-button :loading="loadingSubmissions" :disabled="busy" @click="refreshTaskData">刷新列表</el-button>
         </div>
       </template>
 
@@ -116,7 +117,9 @@
       </el-row>
 
       <el-table
+        v-loading="loadingSubmissions"
         :data="filteredRows"
+        row-key="id"
         border
         stripe
         highlight-current-row
@@ -146,7 +149,7 @@
             <el-button
               size="small"
               :loading="singleParsingId === row.id"
-              :disabled="row.match_status === '重复作废'"
+              :disabled="!canParse(row)"
               @click.stop="parseOne(row)"
             >
               {{ row.parse_status === '解析完成' ? '重新解析' : '解析' }}
@@ -163,7 +166,7 @@
             <strong>单份报告解析结果</strong>
             <div class="muted">{{ selectedDetail.original_filename }}</div>
           </div>
-          <el-button :loading="singleParsingId === selectedDetail.id" @click="parseOne(selectedDetail)">
+          <el-button :loading="singleParsingId === selectedDetail.id" :disabled="!canParse(selectedDetail)" @click="parseOne(selectedDetail)">
             重新解析该报告
           </el-button>
         </div>
@@ -215,7 +218,7 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import { api } from '@/api/client'
@@ -228,9 +231,16 @@ import { isTaskActive } from '@/utils/taskStatus'
 const submissions = ref([])
 const selectedTask = ref(null)
 const selectedDetail = ref(null)
+const selectedSubmissionId = ref(null)
 const parsing = ref(false)
 const singleParsingId = ref(null)
 const loadingSubmissions = ref(false)
+const busy = computed(() => parsing.value || singleParsingId.value !== null)
+let taskSequence = 0
+let submissionsSequence = 0
+let summarySequence = 0
+let detailSequence = 0
+let disposed = false
 const parseStatusFilter = ref('全部')
 const matchStatusFilter = ref('全部')
 const route = useRoute()
@@ -293,17 +303,28 @@ const imagePaths = computed(() => {
 })
 
 async function selectTask(row) {
-  if (!row || !isActiveTask(row)) {
-    selectedTask.value = null
-    selectedDetail.value = null
-    submissions.value = []
-    resetParseSummary()
+  if (disposed) return
+  const task = row && isTaskActive(row) ? row : null
+  if (task && selectedTask.value?.id === task.id) {
+    selectedTask.value = task
     return
   }
-  if (selectedTask.value?.id === row.id) return
-  selectedTask.value = row
+  taskSequence++
+  submissionsSequence++
+  summarySequence++
+  detailSequence++
+  selectedTask.value = task
+  selectedSubmissionId.value = null
   selectedDetail.value = null
-  await refreshTaskData()
+  submissions.value = []
+  loadingSubmissions.value = false
+  clearNotice()
+  resetParseSummary()
+  if (task) await refreshTaskData()
+}
+
+function isCurrentTask(taskId, sequence) {
+  return !disposed && taskSequence === sequence && selectedTask.value?.id === taskId
 }
 
 async function refreshTaskData() {
@@ -312,54 +333,83 @@ async function refreshTaskData() {
 
 async function loadSubmissions() {
   if (!selectedTask.value) return
+  const taskId = selectedTask.value.id
+  const context = taskSequence
+  const sequence = ++submissionsSequence
   loadingSubmissions.value = true
   try {
-    const result = await api.listSubmissions(selectedTask.value.id)
+    const result = await api.listSubmissions(taskId)
+    if (!isCurrentTask(taskId, context) || sequence !== submissionsSequence) return
     submissions.value = result.data || []
-    if (selectedDetail.value && !submissions.value.some((item) => item.id === selectedDetail.value.id)) {
-      selectedDetail.value = null
+    if (!filteredRows.value.some((item) => item.id === selectedSubmissionId.value)) {
+      clearSubmissionSelection()
+    } else {
+      await loadSubmissionDetail(selectedSubmissionId.value)
+    }
+  } catch {
+    if (isCurrentTask(taskId, context) && sequence === submissionsSequence) {
+      submissions.value = []
+      clearSubmissionSelection()
     }
   } finally {
-    loadingSubmissions.value = false
+    if (isCurrentTask(taskId, context) && sequence === submissionsSequence) loadingSubmissions.value = false
   }
 }
 
 async function loadParseSummary() {
   if (!selectedTask.value) return
-  const result = await api.getParseSummary(selectedTask.value.id)
-  Object.assign(parseSummary, result.data || {})
+  const taskId = selectedTask.value.id
+  const context = taskSequence
+  const sequence = ++summarySequence
+  try {
+    const result = await api.getParseSummary(taskId)
+    if (isCurrentTask(taskId, context) && sequence === summarySequence) Object.assign(parseSummary, result.data || {})
+  } catch {
+    // Request errors are presented by the shared API client.
+  }
 }
 
 async function parseTask(reparse) {
-  if (!selectedTask.value) return
-  if (reparse) {
-    await ElMessageBox.confirm('确认重新解析所有可处理报告？已有解析结果会被覆盖。', '重新解析确认', {
-      type: 'warning'
-    })
-  }
+  if (!selectedTask.value || !isTaskActive(selectedTask.value) || busy.value || loadingSubmissions.value) return
+  const taskId = selectedTask.value.id
+  const context = taskSequence
   parsing.value = true
   try {
-    const result = await api.parseTaskSubmissions(selectedTask.value.id, reparse)
+    if (reparse) {
+      await ElMessageBox.confirm(`确认重新解析“${selectedTask.value.task_name}”的所有可处理报告？已有解析结果会被覆盖。`, '重新解析确认', {
+        type: 'warning'
+      })
+    }
+    if (!isCurrentTask(taskId, context) || !isTaskActive(selectedTask.value)) return
+    const result = await api.parseTaskSubmissions(taskId, reparse)
+    if (!isCurrentTask(taskId, context)) return
     const data = result.data || {}
     showNotice('success', `解析完成：成功 ${data.success || 0} 份，失败 ${data.failed || 0} 份，跳过 ${data.skipped || 0} 份。`)
     await refreshTaskData()
+  } catch {
+    // Cancellation is intentional; API failures are presented by the shared client.
   } finally {
     parsing.value = false
   }
 }
 
 async function parseOne(row) {
-  if (!row || row.match_status === '重复作废') return
-  singleParsingId.value = row.id
+  if (!canParse(row)) return
+  const taskId = selectedTask.value.id
+  const context = taskSequence
+  const submissionId = row.id
+  singleParsingId.value = submissionId
   try {
-    const result = await api.parseSubmission(row.id)
+    const result = await api.parseSubmission(submissionId)
+    if (!isCurrentTask(taskId, context)) return
     if (result.ok) {
       showNotice('success', '解析完成。')
     } else {
       showNotice('warning', result.data?.parse_error || '解析失败。')
     }
     await refreshTaskData()
-    await selectSubmission(row)
+  } catch {
+    // Request errors are presented by the shared API client.
   } finally {
     singleParsingId.value = null
   }
@@ -367,12 +417,51 @@ async function parseOne(row) {
 
 async function selectSubmission(row) {
   if (!row) {
-    selectedDetail.value = null
+    if (loadingSubmissions.value && filteredRows.value.some((item) => item.id === selectedSubmissionId.value)) return
+    clearSubmissionSelection()
     return
   }
-  const result = await api.getSubmission(row.id)
-  selectedDetail.value = result.data
+  if (loadingSubmissions.value || !filteredRows.value.some((item) => item.id === row.id)) return
+  if (selectedSubmissionId.value === row.id) return
+  selectedSubmissionId.value = row.id
+  await loadSubmissionDetail(row.id)
 }
+
+async function loadSubmissionDetail(submissionId) {
+  if (!selectedTask.value || selectedSubmissionId.value !== submissionId) return
+  const taskId = selectedTask.value.id
+  const context = taskSequence
+  const sequence = ++detailSequence
+  selectedDetail.value = null
+  try {
+    const result = await api.getSubmission(submissionId)
+    if (!isCurrentTask(taskId, context) || sequence !== detailSequence || selectedSubmissionId.value !== submissionId) return
+    const detail = result.data
+    if (detail?.id === submissionId && Number(detail.task_id || detail.grading_task_id) === Number(taskId)) {
+      selectedDetail.value = detail
+    }
+  } catch {
+    // Leave the old detail cleared when this request fails.
+  }
+}
+
+function clearSubmissionSelection() {
+  detailSequence++
+  selectedSubmissionId.value = null
+  selectedDetail.value = null
+}
+
+function canParse(row) {
+  if (!row || !selectedTask.value || !isTaskActive(selectedTask.value) || busy.value || loadingSubmissions.value) return false
+  const current = submissions.value.find((item) => item.id === row.id)
+  return Boolean(current && current.match_status !== '重复作废')
+}
+
+watch([parseStatusFilter, matchStatusFilter], () => {
+  if (!filteredRows.value.some((row) => row.id === selectedSubmissionId.value)) clearSubmissionSelection()
+})
+
+onBeforeUnmount(() => { disposed = true; taskSequence++; detailSequence++ })
 
 function previewText(text) {
   if (!text) return '暂无内容。'

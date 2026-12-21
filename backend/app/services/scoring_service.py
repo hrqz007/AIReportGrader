@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
+from uuid import uuid4
 
 from app.db.database import execute, fetch_all, fetch_one, get_connection
 from app.services.ai_client import chat_completion_stream, encode_image_to_data_url, kimi_fast_extra_body
 from app.services.ai_provider_service import get_default_config, test_config
 from app.services.file_service import resolve_stored_file_path
+from app.services import operation_guard
 from app.utils.json_utils import extract_json_from_text, validate_and_normalize_ai_score
 
 MATCHED = "已匹配"
@@ -19,7 +22,7 @@ AI_FAILED = "初评失败"
 MAX_TEXT_CHARS = 6000
 MAX_OUTPUT_TOKENS = 2048
 DEFAULT_VISION_IMAGES = 3
-PROMPT_TEMPLATE_VERSION = "scoring_prompt_v2.2"
+PROMPT_TEMPLATE_VERSION = "scoring_prompt_v2.3"
 
 
 def build_scoring_prompt(
@@ -87,6 +90,7 @@ Prompt模板版本：{PROMPT_TEMPLATE_VERSION}
 必须截图：{_truncate(experiment.get("required_screenshots"), 500)}
 重点检查：{_truncate(experiment.get("key_evaluation_points"), 800)}
 常见错误：{_truncate(experiment.get("common_errors"), 500)}
+特殊说明：{str(experiment.get("special_notes") or "").strip()}
 
 【评分标准】
 {json.dumps(rubric_payload, ensure_ascii=False)}
@@ -104,7 +108,7 @@ Prompt模板版本：{PROMPT_TEMPLATE_VERSION}
 {json.dumps(output_schema, ensure_ascii=False)}
 
 【约束】
-1. rubric_scores 必须覆盖所有评分项。
+1. rubric_scores 必须按 rubric_item_id 覆盖所有评分项，每项恰好一次，禁止遗漏、重复或添加其他评分项。
 2. ai_score 不能小于 0，不能大于 max_score。
 3. confidence 只能是“高”“中”“低”。
 4. requires_review=true 的评分项必须 need_teacher_review=true。
@@ -120,15 +124,37 @@ def score_submission(
     image_mode: str = "first_3",
     image_indices: list[int] | None = None,
 ) -> dict:
+    try:
+        with operation_guard.submission_operation(submission_id):
+            return _score_submission_locked(submission_id, rescore, use_vision, image_mode, image_indices)
+    except ValueError as exc:
+        # Lock rejection must never mutate another run's state.
+        return {"ok": False, "message": str(exc)}
+
+
+def _score_submission_locked(
+    submission_id: int, rescore: bool, use_vision: bool,
+    image_mode: str, image_indices: list[int] | None,
+) -> dict:
     submission = fetch_one("SELECT * FROM submissions WHERE id = ?", (submission_id,))
     if not submission:
         return {"ok": False, "message": "未找到提交记录。"}
-    if not rescore and submission.get("ai_status") == AI_DONE:
-        return {"ok": True, "message": "该报告已完成初评，已跳过。", "skipped": True}
-
+    run_revision = None
+    raw_content = ""
+    run_raw = {}
     try:
         _validate_submission(submission)
         task = _get_task(int(submission.get("task_id") or submission.get("grading_task_id")))
+        if submission.get("ai_status") == AI_RUNNING:
+            raise ValueError("该报告正在初评，请等待当前操作完成。")
+        if not rescore and submission.get("ai_status") == AI_DONE:
+            return {"ok": True, "message": "该报告已完成初评，已跳过。", "skipped": True}
+        if submission.get("review_status") == "已复核" or fetch_one("SELECT 1 FROM teacher_scores WHERE submission_id = ?", (submission_id,)):
+            raise ValueError("已有教师评分或已复核，请先显式重置复核，再重新初评。")
+        metadata = {"run_id": uuid4().hex, "prompt_template_version": PROMPT_TEMPLATE_VERSION}
+        run_raw = {"scoring_context": metadata}
+        # Freeze the task's rubric before reading any prompt inputs.
+        run_revision = _claim_scoring(submission)
         course = fetch_one("SELECT * FROM courses WHERE id = ?", (task["course_id"],))
         experiment = fetch_one("SELECT * FROM experiments WHERE id = ?", (task["experiment_id"],))
         rubric_items = _get_rubric_items(int(task["experiment_id"]))
@@ -162,15 +188,22 @@ def score_submission(
         if vision_enabled:
             messages = _build_multimodal_messages(messages, selected_image_infos)
             model_name = config.get("vision_model") or config.get("text_model")
-
-        execute(
-            """
-            UPDATE submissions
-            SET ai_status = ?, ai_error = NULL, ai_scored_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (AI_RUNNING, submission_id),
+        sent_image_count = sum(
+            1 for message in messages if isinstance(message.get("content"), list)
+            for part in message["content"] if part.get("type") == "image_url"
         )
+        metadata.update({
+            "config_id": config.get("id"),
+            "provider_name": config.get("provider_name"),
+            "provider_type": config.get("provider_type"),
+            "model": model_name,
+            "prompt_template_version": PROMPT_TEMPLATE_VERSION,
+            "prompt_sha256": hashlib.sha256(json.dumps(messages, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest(),
+            "sent_text_length": len(sent_text),
+            "sent_image_count": sent_image_count,
+            "image_mode": image_mode,
+            "use_vision": vision_enabled,
+        })
         result = chat_completion_stream(
             config=config,
             messages=messages,
@@ -179,14 +212,20 @@ def score_submission(
             timeout=120,
             extra_body=kimi_fast_extra_body(config, model_name),
         )
+        raw_content = result.get("content") or ""
+        run_raw = {"provider_response": result.get("raw"), "scoring_context": metadata}
         if not result.get("ok"):
             raise RuntimeError(result.get("user_message") or result.get("error") or "AI 请求失败。")
-        parsed = extract_json_from_text(result.get("content") or "")
+        parsed = extract_json_from_text(raw_content)
         if parsed is None:
-            _mark_failed(submission_id, "AI 返回内容不是有效 JSON。", raw_response=result.get("content") or "")
-            return {"ok": False, "message": "AI 返回内容不是有效 JSON。"}
+            raise ValueError("AI 返回内容不是有效 JSON。")
         normalized = validate_and_normalize_ai_score(parsed, rubric_items)
-        _save_ai_result(submission, normalized, result.get("content") or "", result.get("raw") or {})
+        if len(anonymized_text) > MAX_TEXT_CHARS:
+            for item in normalized["rubric_scores"]:
+                item["need_teacher_review"] = True
+                if item["confidence"] == "高":
+                    item["confidence"] = "中"
+        _save_ai_result(submission, normalized, raw_content, run_raw, expected_revision=run_revision)
         return {
             "ok": True,
             "message": "AI 初评完成。",
@@ -198,12 +237,15 @@ def score_submission(
                 "image_count": len(image_infos),
                 "use_vision": vision_enabled,
                 "image_mode": image_mode,
-                "sent_image_count": len(selected_image_infos) if vision_enabled else 0,
+                "sent_image_count": sent_image_count,
                 "prompt_template_version": PROMPT_TEMPLATE_VERSION,
+                "row_revision": run_revision + 1,
+                "run_id": metadata["run_id"],
             },
         }
     except Exception as exc:
-        _mark_failed(submission_id, str(exc))
+        if run_revision is not None:
+            _mark_failed(submission_id, str(exc), raw_content, expected_revision=run_revision, raw=run_raw)
         return {"ok": False, "message": str(exc)}
 
 
@@ -213,6 +255,7 @@ def score_task(
     use_vision: bool = False,
     image_mode: str = "first_3",
 ) -> dict:
+    operation_guard.assert_task_active(task_id)
     if image_mode == "custom":
         image_mode = "first_3"
     rows = fetch_all(
@@ -231,30 +274,44 @@ def score_task(
         if row.get("ai_status") == AI_DONE and not rescore_completed:
             skipped += 1
             continue
-        result = score_submission(int(row["id"]), rescore=True, use_vision=use_vision, image_mode=image_mode)
-        if result.get("ok"):
+        result = score_submission(int(row["id"]), rescore=rescore_completed, use_vision=use_vision, image_mode=image_mode)
+        if result.get("skipped"):
+            skipped += 1
+        elif result.get("ok"):
             success += 1
         else:
             failed += 1
     return {"total": len(rows), "success": success, "failed": failed, "skipped": skipped}
 
 
-def reset_submission_ai_status(submission_id: int) -> dict:
-    with get_connection() as conn:
-        conn.execute("DELETE FROM ai_scores WHERE submission_id = ?", (submission_id,))
-        conn.execute(
-            """
-            UPDATE submissions
-            SET ai_status = ?, ai_total_score = NULL, ai_overall_comment = NULL,
-                ai_student_feedback = NULL, ai_common_error_tags = NULL,
-                ai_teacher_review_points = NULL, ai_raw_response = NULL,
-                ai_error = NULL, ai_prompt_version = NULL, ai_scored_at = NULL, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (AI_NOT_STARTED, submission_id),
-        )
-        conn.commit()
-    return {"ok": True, "message": "该报告 AI 状态已重置。"}
+def reset_submission_ai_status(submission_id: int, expected_revision: int | None = None) -> dict:
+    try:
+        with operation_guard.submission_operation(submission_id):
+            submission = fetch_one("SELECT * FROM submissions WHERE id = ?", (submission_id,))
+            if not submission:
+                raise ValueError("未找到提交记录。")
+            _get_task(int(submission.get("task_id") or submission.get("grading_task_id")))
+            with get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = _load_ai_mutable(conn, submission_id, expected_revision)
+                cursor = conn.execute(
+                    """
+                    UPDATE submissions
+                    SET ai_status = ?, ai_total_score = NULL, ai_overall_comment = NULL,
+                        ai_student_feedback = NULL, ai_common_error_tags = NULL,
+                        ai_teacher_review_points = NULL, ai_raw_response = NULL,
+                        ai_error = NULL, ai_prompt_version = NULL, ai_scored_at = NULL,
+                        updated_at = CURRENT_TIMESTAMP, row_revision = row_revision + 1
+                    WHERE id = ? AND row_revision = ?
+                    """,
+                    (AI_NOT_STARTED, submission_id, current["row_revision"]),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("报告已更新，请刷新后重置 AI。")
+                conn.execute("DELETE FROM ai_scores WHERE submission_id = ?", (submission_id,))
+            return {"ok": True, "message": "该报告 AI 状态已重置。", "row_revision": current["row_revision"] + 1}
+    except ValueError as exc:
+        return {"ok": False, "message": str(exc)}
 
 
 def get_ai_summary(task_id: int) -> dict:
@@ -305,14 +362,14 @@ def _build_multimodal_messages(messages: list[dict], selected_image_infos: list[
     for image in selected_image_infos:
         image_path = image.get("path")
         if not image_path:
-            continue
+            raise ValueError(f"截图 {image.get('index')} 缺少文件路径，请重新解析报告或取消图片初评。")
         try:
             resolved_path = resolve_stored_file_path(image_path)
-            if not resolved_path.exists():
-                continue
+            if not resolved_path.is_file():
+                raise ValueError("截图文件不存在")
             content.append({"type": "image_url", "image_url": {"url": encode_image_to_data_url(resolved_path)}})
-        except Exception:
-            continue
+        except Exception as exc:
+            raise ValueError(f"截图 {image.get('index')} 无法读取或格式无效，请重新解析报告或取消图片初评：{exc}") from exc
     content.append({"type": "text", "text": text})
     user_message["content"] = content
     converted[-1] = user_message
@@ -329,20 +386,22 @@ def _validate_submission(submission: dict) -> None:
 
 
 def _get_task(task_id: int) -> dict:
-    task = fetch_one("SELECT * FROM grading_tasks WHERE id = ?", (task_id,))
-    if not task:
-        raise ValueError("未找到批改任务。")
-    return task
+    return operation_guard.assert_task_active(task_id)
 
 
 def _get_rubric_items(experiment_id: int) -> list[dict]:
     return fetch_all("SELECT * FROM rubric_items WHERE experiment_id = ? ORDER BY sort_order ASC, id ASC", (experiment_id,))
 
 
-def _save_ai_result(submission: dict, normalized: dict, raw_content: str, raw: Any) -> None:
+def _save_ai_result(submission: dict, normalized: dict, raw_content: str, raw: Any, expected_revision: int | None = None) -> None:
     submission_id = int(submission["id"])
     task_id = int(submission.get("task_id") or submission.get("grading_task_id"))
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _load_ai_mutable(conn, submission_id, expected_revision, allow_running=True)
+        _validate_submission(current)
+        if current.get("ai_status") != AI_RUNNING:
+            raise ValueError("报告初评状态已改变，请刷新后重试。")
         conn.execute("DELETE FROM ai_scores WHERE submission_id = ?", (submission_id,))
         for item in normalized["rubric_scores"]:
             conn.execute(
@@ -367,14 +426,15 @@ def _save_ai_result(submission: dict, normalized: dict, raw_content: str, raw: A
                     int(bool(item.get("need_teacher_review"))),
                 ),
             )
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE submissions
             SET ai_status = ?, ai_total_score = ?, ai_overall_comment = ?,
                 ai_student_feedback = ?, ai_common_error_tags = ?, ai_teacher_review_points = ?,
                 ai_raw_response = ?, ai_error = NULL, ai_prompt_version = ?,
-                ai_scored_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
+                ai_scored_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP,
+                row_revision = row_revision + 1
+            WHERE id = ? AND row_revision = ? AND ai_status = ?
             """,
             (
                 AI_DONE,
@@ -383,24 +443,73 @@ def _save_ai_result(submission: dict, normalized: dict, raw_content: str, raw: A
                 normalized.get("student_feedback") or "",
                 json.dumps(normalized.get("common_error_tags") or [], ensure_ascii=False),
                 json.dumps(normalized.get("teacher_review_points") or [], ensure_ascii=False),
-                json.dumps({"content": raw_content, "raw": raw}, ensure_ascii=False),
+                json.dumps({"content": raw_content, "raw": raw}, ensure_ascii=False, allow_nan=False),
                 PROMPT_TEMPLATE_VERSION,
                 submission_id,
+                current["row_revision"],
+                AI_RUNNING,
             ),
         )
+        if cursor.rowcount != 1:
+            raise ValueError("报告已更新，未覆盖当前评分。")
         conn.commit()
 
 
-def _mark_failed(submission_id: int, message: str, raw_response: str | None = None) -> None:
+def _mark_failed(
+    submission_id: int, message: str, raw_response: str | None = None,
+    *, expected_revision: int, raw: Any = None,
+) -> None:
     execute(
         """
         UPDATE submissions
-        SET ai_status = ?, ai_error = ?, ai_raw_response = COALESCE(?, ai_raw_response),
-            ai_scored_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
+        SET ai_status = ?, ai_error = ?, ai_raw_response = ?,
+            ai_scored_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP,
+            row_revision = row_revision + 1
+        WHERE id = ? AND row_revision = ? AND ai_status = ?
+          AND COALESCE(review_status, '') != '已复核'
+          AND NOT EXISTS (SELECT 1 FROM teacher_scores WHERE submission_id = submissions.id)
         """,
-        (AI_FAILED, message[:2000], raw_response, submission_id),
+        (AI_FAILED, message[:2000], json.dumps({"content": raw_response or "", "raw": raw}, ensure_ascii=False), submission_id, expected_revision, AI_RUNNING),
     )
+
+
+def _load_ai_mutable(conn, submission_id: int, expected_revision: int | None, allow_running: bool = False) -> dict:
+    row = conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
+    if not row:
+        raise ValueError("未找到提交记录。")
+    submission = dict(row)
+    task = conn.execute("SELECT status FROM grading_tasks WHERE id = ?", (submission.get("task_id") or submission.get("grading_task_id"),)).fetchone()
+    if not task or task["status"] not in {None, "", "草稿", "进行中"}:
+        raise ValueError("批改任务已结束或已归档，不能修改 AI 评分。")
+    if expected_revision is not None:
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise ValueError("expected_revision 必须是非负整数。")
+        if submission["row_revision"] != expected_revision:
+            raise ValueError("报告已更新，请刷新后重试。")
+    if not allow_running and submission.get("ai_status") == AI_RUNNING:
+        raise ValueError("该报告正在初评，请等待当前操作完成。")
+    if submission.get("review_status") == "已复核" or conn.execute("SELECT 1 FROM teacher_scores WHERE submission_id = ?", (submission_id,)).fetchone():
+        raise ValueError("已有教师评分或已复核，请先显式重置复核，再修改 AI 评分。")
+    return submission
+
+
+def _claim_scoring(submission: dict) -> int:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _load_ai_mutable(conn, int(submission["id"]), submission["row_revision"])
+        _validate_submission(current)
+        cursor = conn.execute(
+            """
+            UPDATE submissions
+            SET ai_status = ?, ai_error = NULL, updated_at = CURRENT_TIMESTAMP,
+                row_revision = row_revision + 1
+            WHERE id = ? AND row_revision = ?
+            """,
+            (AI_RUNNING, current["id"], current["row_revision"]),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("报告已更新，未启动重复评分。")
+    return current["row_revision"] + 1
 
 
 def _build_image_infos(submission: dict) -> list[dict]:

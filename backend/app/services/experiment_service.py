@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from sqlite3 import Connection
+
 from app.db.database import execute, fetch_all, fetch_one, get_connection
 
 
@@ -55,6 +57,35 @@ def get_experiment(experiment_id: int) -> dict | None:
     return fetch_one("SELECT * FROM experiments WHERE id = ?", (experiment_id,))
 
 
+def assert_scoring_spec_editable(experiment_id: int, conn: Connection | None = None) -> None:
+    """Mutating callers must pass their BEGIN IMMEDIATE transaction connection."""
+    read_one = fetch_one if conn is None else lambda query, params: conn.execute(query, params).fetchone()
+    if read_one("SELECT id FROM experiments WHERE id = ?", (experiment_id,)) is None:
+        raise ValueError("未找到实验任务。")
+    evidence = read_one(
+        """
+        SELECT gt.id FROM grading_tasks gt
+        WHERE gt.experiment_id = ? AND (
+            EXISTS (
+                SELECT 1 FROM submissions s
+                WHERE COALESCE(s.task_id, s.grading_task_id) = gt.id
+                  AND (s.ai_status IN ('初评中', '初评完成')
+                       OR s.review_status = '已复核'
+                       OR s.ai_total_score IS NOT NULL OR s.teacher_total_score IS NOT NULL
+                       OR EXISTS (SELECT 1 FROM ai_scores a WHERE a.submission_id = s.id)
+                       OR EXISTS (SELECT 1 FROM teacher_scores t WHERE t.submission_id = s.id))
+            )
+            OR EXISTS (SELECT 1 FROM ai_scores a WHERE a.task_id = gt.id)
+            OR EXISTS (SELECT 1 FROM teacher_scores t WHERE t.task_id = gt.id)
+            OR EXISTS (SELECT 1 FROM scoring_jobs j WHERE j.task_id = gt.id AND j.status IN ('queued', 'running'))
+        ) LIMIT 1
+        """,
+        (experiment_id,),
+    )
+    if evidence:
+        raise ValueError("该实验关联任务正在初评或已有 AI/教师评分记录，实验说明及评分标准已冻结，不能新增、修改或删除。请复制实验用于后续教学。")
+
+
 def create_experiment(
     course_id: int,
     experiment_name: str,
@@ -103,77 +134,74 @@ def update_experiment(
     common_errors: str | None = None,
     special_notes: str | None = None,
 ) -> None:
-    if get_experiment(experiment_id) is None:
-        raise ValueError("未找到实验任务。")
     experiment_name = _required(experiment_name, "实验任务名称")
     objectives = _optional(experiment_objectives)
     requirements = _optional(experiment_requirements)
-    execute(
-        """
-        UPDATE experiments
-        SET title = ?,
-            experiment_name = ?,
-            description = ?,
-            requirements = ?,
-            experiment_objectives = ?,
-            experiment_requirements = ?,
-            required_screenshots = ?,
-            key_evaluation_points = ?,
-            common_errors = ?,
-            special_notes = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-        """,
-        (
-            experiment_name,
-            experiment_name,
-            objectives,
-            requirements,
-            objectives,
-            requirements,
-            _optional(required_screenshots),
-            _optional(key_evaluation_points),
-            _optional(common_errors),
-            _optional(special_notes),
-            experiment_id,
-        ),
-    )
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        assert_scoring_spec_editable(experiment_id, conn=conn)
+        conn.execute(
+            """
+            UPDATE experiments
+            SET title = ?,
+                experiment_name = ?,
+                description = ?,
+                requirements = ?,
+                experiment_objectives = ?,
+                experiment_requirements = ?,
+                required_screenshots = ?,
+                key_evaluation_points = ?,
+                common_errors = ?,
+                special_notes = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (
+                experiment_name,
+                experiment_name,
+                objectives,
+                requirements,
+                objectives,
+                requirements,
+                _optional(required_screenshots),
+                _optional(key_evaluation_points),
+                _optional(common_errors),
+                _optional(special_notes),
+                experiment_id,
+            ),
+        )
 
 
 def delete_experiment(experiment_id: int) -> None:
-    if get_experiment(experiment_id) is None:
-        raise ValueError("未找到实验任务。")
-    deps = count_experiment_dependencies(experiment_id)
-    blocking = []
-    if deps["grading_tasks"] > 0:
-        blocking.append(f"批改任务 {deps['grading_tasks']} 个")
-    if deps["submissions"] > 0:
-        blocking.append(f"提交记录 {deps['submissions']} 条")
-    if deps["rubric_items"] > 0:
-        blocking.append(f"评分标准 {deps['rubric_items']} 项")
-    if blocking:
-        raise ValueError("该实验任务已有后续数据，不能直接删除：" + "、".join(blocking) + "。")
-    execute("DELETE FROM experiments WHERE id = ?", (experiment_id,))
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        assert_scoring_spec_editable(experiment_id, conn=conn)
+        deps = count_experiment_dependencies(experiment_id, conn=conn)
+        blocking = []
+        if deps["grading_tasks"] > 0:
+            blocking.append(f"批改任务 {deps['grading_tasks']} 个")
+        if deps["submissions"] > 0:
+            blocking.append(f"提交记录 {deps['submissions']} 条")
+        if deps["rubric_items"] > 0:
+            blocking.append(f"评分标准 {deps['rubric_items']} 项")
+        if blocking:
+            raise ValueError("该实验任务已有后续数据，不能直接删除：" + "、".join(blocking) + "。")
+        conn.execute("DELETE FROM experiments WHERE id = ?", (experiment_id,))
 
 
-def count_experiment_dependencies(experiment_id: int) -> dict:
-    rubric_count = fetch_one("SELECT COUNT(*) AS count FROM rubric_items WHERE experiment_id = ?", (experiment_id,))["count"]
-    task_count = 0
-    submission_count = 0
-    try:
-        task_count = fetch_one("SELECT COUNT(*) AS count FROM grading_tasks WHERE experiment_id = ?", (experiment_id,))["count"]
-        submission_count = fetch_one(
-            """
-            SELECT COUNT(*) AS count
-            FROM submissions s
-            JOIN grading_tasks gt ON gt.id = COALESCE(s.task_id, s.grading_task_id)
-            WHERE gt.experiment_id = ?
-            """,
-            (experiment_id,),
-        )["count"]
-    except Exception:
-        task_count = 0
-        submission_count = 0
+def count_experiment_dependencies(experiment_id: int, conn: Connection | None = None) -> dict:
+    read_one = fetch_one if conn is None else lambda query, params: conn.execute(query, params).fetchone()
+    rubric_count = read_one("SELECT COUNT(*) AS count FROM rubric_items WHERE experiment_id = ?", (experiment_id,))["count"]
+    task_count = read_one("SELECT COUNT(*) AS count FROM grading_tasks WHERE experiment_id = ?", (experiment_id,))["count"]
+    submission_count = read_one(
+        """
+        SELECT COUNT(*) AS count
+        FROM submissions s
+        JOIN grading_tasks gt ON gt.id = COALESCE(s.task_id, s.grading_task_id)
+        WHERE gt.experiment_id = ?
+        """,
+        (experiment_id,),
+    )["count"]
     return {
         "rubric_items": int(rubric_count or 0),
         "grading_tasks": int(task_count or 0),

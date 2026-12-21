@@ -83,21 +83,33 @@ def get_submission_image(submission_id: int, image_index: int) -> FileResponse:
 
 
 @router.post("/submissions/{submission_id}/initialize")
-def initialize_teacher_scores(submission_id: int, force: bool = Query(default=False)) -> dict:
-    return review_service.initialize_teacher_scores_from_ai(submission_id, force=force)
+def initialize_teacher_scores(
+    submission_id: int, force: bool = Query(default=False), expected_revision: int | None = Query(default=None, ge=0),
+) -> dict:
+    return _write_result(review_service.initialize_teacher_scores_from_ai(submission_id, force=force, expected_revision=expected_revision))
 
 
 @router.post("/submissions/{submission_id}/save")
 def save_teacher_scores(submission_id: int, payload: ReviewSave) -> dict:
-    return review_service.save_teacher_scores(
+    return _write_result(review_service.save_teacher_scores(
         submission_id,
         [item.model_dump() for item in payload.score_rows],
         overall_comment=payload.overall_comment,
         reviewer_name=payload.reviewer_name,
         mark_completed=payload.mark_completed,
-    )
+        expected_revision=payload.expected_revision,
+        expected_ai_scored_at=payload.expected_ai_scored_at,
+        expected_updated_at=payload.expected_updated_at,
+        expected_ai_fingerprint=payload.expected_ai_fingerprint,
+    ))
 
 
 @router.post("/submissions/{submission_id}/reset")
-def reset_review(submission_id: int) -> dict:
-    return review_service.reset_review(submission_id)
+def reset_review(submission_id: int, expected_revision: int | None = Query(default=None, ge=0)) -> dict:
+    return _write_result(review_service.reset_review(submission_id, expected_revision=expected_revision))
+
+
+def _write_result(result: dict) -> dict:
+    if not result.get("ok") and result.get("error_type") == "conflict":
+        raise HTTPException(status_code=409, detail=result["message"])
+    return result

@@ -202,6 +202,7 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import { api } from '@/api/client'
 import InlineActionNotice from '@/components/InlineActionNotice.vue'
@@ -217,7 +218,11 @@ const filterExperiments = ref([])
 const tasks = ref([])
 const rubricWarning = ref(false)
 const taskKeyword = ref('')
-const activeTab = ref('create')
+const route = useRoute()
+const activeTab = ref(route.query.tab === 'list' ? 'list' : 'create')
+watch(() => route.query.tab, (tab) => {
+  if (tab === 'list' || tab === 'create') activeTab.value = tab
+})
 const taskStatusScope = ref('active')
 const courseColumns = [{ prop: 'display_name', label: '课程与学期', minWidth: 260 }]
 const classColumns = [{ prop: 'class_name', label: '教学班', minWidth: 220 }, { prop: 'description', label: '说明', minWidth: 220 }]

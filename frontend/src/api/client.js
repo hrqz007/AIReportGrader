@@ -10,7 +10,7 @@ http.interceptors.response.use(
   (error) => {
     const message = error.response?.data?.detail || error.response?.data?.message || error.message || '请求失败'
     error.userMessage = message
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && !error.config?.silent) {
       window.dispatchEvent(new CustomEvent('app-api-error', { detail: { message } }))
     }
     return Promise.reject(error)
@@ -96,6 +96,7 @@ export const api = {
   testAIProvider: (id) => http.post(`/ai-providers/${id}/test`, null, { timeout: 60000 }),
   testDefaultAIProvider: () => http.post('/scoring/test-default', null, { timeout: 60000 }),
   getAISummary: (taskId) => http.get(`/scoring/summary/${taskId}`),
+  getScoringSettings: () => http.get('/scoring/settings'),
   listAIScores: (submissionId) => http.get(`/scoring/scores/${submissionId}`),
   scoreSubmission: (submissionId, rescore = true, useVision = false, imageMode = 'first_3', imageIndices = []) => http.post(`/scoring/submissions/${submissionId}/score`, null, {
     params: {
@@ -112,8 +113,11 @@ export const api = {
       use_vision: useVision,
       image_mode: imageMode
     },
-    timeout: 600000
+    timeout: 30000
   }),
+  getScoringJob: (jobId) => http.get(`/scoring/jobs/${jobId}`),
+  latestScoringJob: (taskId) => http.get(`/scoring/tasks/${taskId}/latest-job`),
+  cancelScoringJob: (jobId) => http.post(`/scoring/jobs/${jobId}/cancel`),
   resetSubmissionAI: (submissionId) => http.post(`/scoring/submissions/${submissionId}/reset`),
   getReviewSummary: (taskId) => http.get(`/reviews/summary/${taskId}`),
   listReviewSubmissions: (taskId, reviewStatus) => http.get('/reviews/submissions', { params: { task_id: taskId, review_status: reviewStatus || undefined } }),
@@ -121,14 +125,21 @@ export const api = {
   reviewOriginalDownloadUrl: (submissionId) => `/api/reviews/submissions/${submissionId}/download-original`,
   reviewOriginalPreviewUrl: (submissionId) => `/api/reviews/submissions/${submissionId}/preview-original`,
   reviewImageUrl: (submissionId, imageIndex) => `/api/reviews/submissions/${submissionId}/images/${imageIndex}`,
-  initializeReviewFromAI: (submissionId, force = false) => http.post(`/reviews/submissions/${submissionId}/initialize`, null, { params: { force } }),
+  initializeReviewFromAI: (submissionId, force = false, expectedRevision = null) => http.post(`/reviews/submissions/${submissionId}/initialize`, null, { params: { force, expected_revision: expectedRevision ?? undefined } }),
   saveReviewScores: (submissionId, payload) => http.post(`/reviews/submissions/${submissionId}/save`, payload),
-  resetReview: (submissionId) => http.post(`/reviews/submissions/${submissionId}/reset`),
+  resetReview: (submissionId, expectedRevision = null) => http.post(`/reviews/submissions/${submissionId}/reset`, null, { params: { expected_revision: expectedRevision ?? undefined } }),
   getExportPreview: (taskId, mode = 'reviewed_only') => http.get(`/exports/preview/${taskId}`, { params: { mode } }),
   getClassAnalysis: (taskId, mode = 'reviewed_only') => http.get(`/exports/analysis/${taskId}`, { params: { mode } }),
   gradesExcelUrl: (taskId, mode = 'reviewed_only') => `/api/exports/grades-excel/${taskId}?mode=${encodeURIComponent(mode)}`,
   analysisExcelUrl: (taskId, mode = 'reviewed_only') => `/api/exports/analysis-excel/${taskId}?mode=${encodeURIComponent(mode)}`,
   getSystemOverview: () => http.get('/system-data/overview'),
+  getAutomaticBackup: () => http.get('/system-data/auto-backup', { silent: true }),
+  saveAutomaticBackup: (payload) => http.put('/system-data/auto-backup', payload),
+  runAutomaticBackup: () => http.post('/system-data/auto-backup/run'),
+  getDiagnostics: () => http.get('/system-data/diagnostics'),
+  runDiagnostics: () => http.post('/system-data/diagnostics/run'),
+  downloadDiagnostics: () => http.get('/system-data/diagnostics/download', { responseType: 'blob' }),
+  getScoringQuality: (taskId, tolerance = 5, sampleIds = null) => http.get(`/scoring/quality/${taskId}`, { params: { tolerance, sample_ids: sampleIds === null ? undefined : sampleIds.join(',') } }),
   backupDownloadUrl: (includeApiKeys = true, includeExports = false) => `/api/system-data/backup/download?include_api_keys=${includeApiKeys}&include_exports=${includeExports}`,
   validateSystemBackup: (file) => {
     const form = new FormData()

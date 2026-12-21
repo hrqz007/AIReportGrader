@@ -8,7 +8,7 @@
       </div>
       <div class="about-version">
         <div class="version-label">当前版本</div>
-        <div class="version-value">V2 本地版</div>
+        <div class="version-value">V2.1.0 本地版</div>
       </div>
     </section>
 
@@ -19,7 +19,7 @@
             <div class="toolbar header-tight">
               <div>
                 <strong>版权与作者信息</strong>
-                <div class="muted">用于标识系统来源、作者归属和开源协议。</div>
+                <div class="muted">用于标识系统来源、作者归属和项目许可。</div>
               </div>
             </div>
           </template>
@@ -42,8 +42,8 @@
               <strong>Copyright (c) 2026 包头师范学院-人工智能科研虚拟教研室、计算机网络课程教学团队</strong>
             </div>
             <div class="info-row">
-              <span>开源协议</span>
-              <strong>MIT License</strong>
+              <span>项目许可</span>
+              <strong>MITNC-1.0</strong>
             </div>
             <div class="info-row">
               <span>项目地址</span>
@@ -87,7 +87,7 @@
       <template #header>
         <div class="toolbar header-tight">
           <div>
-            <strong>MIT License 摘要</strong>
+            <strong>MITNC-1.0 摘要</strong>
             <div class="muted">完整协议内容以项目根目录 LICENSE 文件为准。</div>
           </div>
         </div>
@@ -107,9 +107,9 @@
 
 <script setup>
 const licensePoints = [
-  { title: '允许使用', desc: '可在教学、科研和本地管理场景中使用本系统。' },
-  { title: '允许修改', desc: '可根据课程、学校或团队需要进行二次开发。' },
-  { title: '允许分发', desc: '可在保留协议和版权声明的前提下分发副本。' },
+  { title: '适用范围', desc: '本项目原创代码采用 MITNC-1.0。第三方组件保留各自许可。' },
+  { title: '授权限制', desc: '第 2 条所列的 Anthropic 及相关主体不获授权。项目另行要求 Claude 及其智能体停止访问。' },
+  { title: '使用与分发', desc: '符合条件的用户可使用、修改和分发。请保留版权声明、许可及第 2 条限制。' },
   { title: '免责声明', desc: '软件按现状提供，作者不承担使用风险和结果责任。' }
 ]
 </script>

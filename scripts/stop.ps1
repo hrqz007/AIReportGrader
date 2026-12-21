@@ -1,39 +1,20 @@
-$ErrorActionPreference = "SilentlyContinue"
+﻿$ErrorActionPreference = "Stop"
+$Root = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+$Server = Join-Path $Root "scripts\run_server.py"
+$Python = Join-Path $Root "runtime\python\python.exe"
+$VenvPython = Join-Path $Root "backend\.venv\Scripts\python.exe"
 
-$Root = Split-Path -Parent $PSScriptRoot
-$RuntimeDir = Join-Path $Root ".runtime"
-$PidFile = Join-Path $RuntimeDir "aigrader_v2.pid"
-$UrlPrefix = "127.0.0.1:8000"
-
-$stopped = $false
-
-if (Test-Path $PidFile) {
-    $pidText = (Get-Content $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    $serverPid = 0
-    if ([int]::TryParse($pidText, [ref] $serverPid)) {
-        $process = Get-Process -Id $serverPid -ErrorAction SilentlyContinue
-        if ($process) {
-            Stop-Process -Id $serverPid -Force
-            $stopped = $true
-        }
-    }
-    Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+# Only stop a server whose executable and entry script belong to this copy.
+$Servers = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" |
+    Where-Object {
+        ($_.ExecutablePath -ieq $Python -or $_.ExecutablePath -ieq $VenvPython) -and
+        ($_.CommandLine -and $_.CommandLine.IndexOf($Server, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+    })
+foreach ($Process in $Servers) {
+    Stop-Process -Id $Process.ProcessId -ErrorAction Stop
 }
-
-if (-not $stopped) {
-    $netstat = netstat -ano | Select-String ":8000"
-    foreach ($line in $netstat) {
-        $parts = ($line.ToString() -split "\s+") | Where-Object { $_ }
-        if ($parts.Count -ge 5 -and $parts[1] -like "*$UrlPrefix*") {
-            $serverPid = [int]$parts[-1]
-            Stop-Process -Id $serverPid -Force -ErrorAction SilentlyContinue
-            $stopped = $true
-        }
-    }
-}
-
-if ($stopped) {
+if ($Servers.Count -gt 0) {
     Write-Host "实验智评 V2 已关闭。"
 } else {
-    Write-Host "没有发现正在运行的实验智评 V2 服务。"
+    Write-Host "没有发现从当前目录启动的实验智评 V2 服务；其他程序不会被关闭。"
 }

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 try:
     from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
@@ -58,8 +62,18 @@ def guess_image_mime_type(image_path: str | Path) -> str:
 
 def encode_image_to_data_url(image_path: str | Path) -> str:
     path = Path(image_path)
-    mime_type = guess_image_mime_type(path)
-    encoded = base64.b64encode(path.read_bytes()).decode("utf-8")
+    data = path.read_bytes()
+    try:
+        with Image.open(BytesIO(data)) as image:
+            mime_type = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif"}.get(image.format)
+            if not mime_type:
+                raise ValueError("仅支持 PNG、JPEG、WEBP 或 GIF 截图。")
+            image.verify()
+        with Image.open(BytesIO(data)) as image:
+            image.load()
+    except Exception as exc:
+        raise ValueError(f"截图文件损坏或格式不受支持：{path.name}") from exc
+    encoded = base64.b64encode(data).decode("ascii")
     return f"data:{mime_type};base64,{encoded}"
 
 
@@ -81,6 +95,12 @@ def _chat_completion(
     if not base_url or not api_key or not selected_model:
         return _failure("AI 配置缺少 Base URL、API Key 或模型名称。", "config_error", "AI 配置不完整。")
 
+    client = None
+    content_parts: list[str] = []
+    chunk_count = 0
+    finish_reason = None
+    response_model = None
+    response_id = None
     try:
         client = OpenAI(api_key=api_key, base_url=base_url.rstrip("/"), timeout=timeout)
         kwargs: dict[str, Any] = {"model": selected_model, "messages": messages, "stream": stream}
@@ -90,24 +110,58 @@ def _chat_completion(
             kwargs["extra_body"] = extra_body
 
         if stream:
-            content_parts: list[str] = []
-            chunk_count = 0
-            for chunk in client.chat.completions.create(**kwargs):
-                chunk_count += 1
-                try:
-                    content = chunk.choices[0].delta.content
-                except Exception:
-                    content = None
-                if content:
-                    content_parts.append(str(content))
-            return _success("".join(content_parts), {"stream": True, "chunk_count": chunk_count})
+            response_stream = client.chat.completions.create(**kwargs)
+            try:
+                for chunk in response_stream:
+                    chunk_count += 1
+                    response_model = getattr(chunk, "model", None) or response_model
+                    response_id = getattr(chunk, "id", None) or response_id
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    content = getattr(choice.delta, "content", None)
+                    if content:
+                        content_parts.append(str(content))
+                    reason = getattr(choice, "finish_reason", None)
+                    if reason is not None:
+                        finish_reason = reason
+            finally:
+                if callable(getattr(response_stream, "close", None)):
+                    with suppress(Exception):
+                        response_stream.close()
+            return _completed_response("".join(content_parts), {
+                "stream": True, "chunk_count": chunk_count, "finish_reason": finish_reason,
+                "model": response_model, "id": response_id,
+            }, finish_reason)
 
         response = client.chat.completions.create(**kwargs)
         raw = response.model_dump() if hasattr(response, "model_dump") else response
         content = str(response.choices[0].message.content or "")
-        return _success(content, raw)
+        return _completed_response(content, raw, getattr(response.choices[0], "finish_reason", None))
     except Exception as exc:
-        return _exception_to_failure(exc)
+        result = _exception_to_failure(exc)
+        if stream:
+            result.update(content="".join(content_parts), raw={
+                "stream": True, "chunk_count": chunk_count, "finish_reason": finish_reason,
+                "model": response_model, "id": response_id,
+            })
+        return result
+    finally:
+        if callable(getattr(client, "close", None)):
+            with suppress(Exception):
+                client.close()
+
+
+def _completed_response(content: str, raw: Any, finish_reason: str | None) -> dict:
+    if finish_reason != "stop" or not content.strip():
+        result = _failure(
+            f"Incomplete AI response: finish_reason={finish_reason}",
+            "incomplete_response",
+            "AI 响应为空、被截断或未正常结束，请调整输出长度或模型后重试。",
+        )
+        result.update(content=content, raw=raw)
+        return result
+    return _success(content, raw)
 
 
 def _success(content: str, raw: Any) -> dict:

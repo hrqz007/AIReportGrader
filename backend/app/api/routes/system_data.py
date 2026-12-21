@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, File, Query, UploadFile
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.services import system_data_service
 
@@ -39,9 +40,8 @@ def download_backup(
 
 @router.post("/backup/validate")
 async def validate_backup(file: UploadFile = File(...)) -> dict:
-    data = await file.read()
-    path = system_data_service.save_uploaded_backup(data)
-    result = system_data_service.validate_backup_zip(path)
+    path = await run_in_threadpool(system_data_service.save_uploaded_backup_stream, file.file)
+    result = await run_in_threadpool(system_data_service.validate_backup_zip, path)
     result["saved_path"] = str(path)
     return {"ok": result["ok"], "message": result["message"], "data": result}
 
@@ -50,9 +50,8 @@ async def validate_backup(file: UploadFile = File(...)) -> dict:
 async def restore_backup(file: UploadFile = File(...), confirm_text: str = Query(default="")) -> dict:
     if confirm_text.strip() != "确认恢复":
         return {"ok": False, "message": "请输入“确认恢复”后再执行恢复。", "data": None}
-    data = await file.read()
-    path = system_data_service.save_uploaded_backup(data)
-    result = system_data_service.restore_system_backup(path)
+    path = await run_in_threadpool(system_data_service.save_uploaded_backup_stream, file.file)
+    result = await run_in_threadpool(system_data_service.restore_system_backup, path)
     return {"ok": result["ok"], "message": result["message"], "data": result}
 
 
@@ -74,4 +73,3 @@ def clear_business_data(
         return {"ok": False, "message": f"请输入“{expected}”后再执行。", "data": None}
     result = system_data_service.clear_business_data(include_ai_configs=include_ai_configs)
     return {"ok": result["ok"], "message": result["message"], "data": result}
-

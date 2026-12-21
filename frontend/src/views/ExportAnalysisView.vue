@@ -15,8 +15,9 @@
     <el-tabs v-model="activeTab" class="function-tabs">
       <el-tab-pane label="选择批改任务" name="select">
         <GradingTaskSelectPanel
-          description="先按学期、课程、教学班和实验任务筛选，再选择需要查看成绩与分析的批改任务。默认只显示进行中的任务。"
+          description="批改任务、已结束任务与归档任务"
           :initial-task-id="route.query.task_id"
+          :hide-ended="false"
           @change="selectTask"
         />
       </el-tab-pane>
@@ -41,6 +42,7 @@
           <div><span>教学班</span><strong>{{ selectedTask.class_name }}</strong></div>
           <div><span>实验任务</span><strong>{{ selectedTask.experiment_name }}</strong></div>
           <div><span>批改任务</span><strong>{{ selectedTask.task_name }}</strong></div>
+          <el-tag v-if="!isTaskActive(selectedTask)" type="info">{{ selectedTask.status }}（只读）</el-tag>
         </div>
 
         <div class="summary-grid">
@@ -74,6 +76,7 @@
           <el-table-column prop="匿名编号" label="匿名编号" width="100" />
           <el-table-column prop="AI建议总分" label="AI 建议总分" width="120" align="right" />
           <el-table-column prop="教师确认总分" label="教师确认总分" width="130" align="right" />
+          <el-table-column v-if="mode === 'all_status'" prop="教师暂存总分" label="教师暂存总分" width="130" align="right" />
           <el-table-column prop="复核状态" label="复核状态" width="100" />
           <el-table-column prop="导出状态" label="状态说明" min-width="170" show-overflow-tooltip />
           <el-table-column prop="提交文件名" label="提交文件名" min-width="240" show-overflow-tooltip />
@@ -162,6 +165,9 @@
     </template>
       </el-tab-pane>
 
+      <el-tab-pane label="评分校准" name="quality">
+        <ScoringQualityPanel v-if="activeTab === 'quality'" :task-id="selectedTask?.id || null" />
+      </el-tab-pane>
       <el-tab-pane label="未完成名单" name="unfinished">
     <el-empty v-if="!selectedTask" description="请选择一个批改任务后查看未完成名单。" />
     <template v-else>
@@ -195,12 +201,12 @@
           <div class="download-card">
             <h3>成绩表</h3>
             <p>包含学生信息、AI 建议总分、教师确认总分、复核状态、提交文件名和分项成绩。</p>
-            <el-button type="primary" @click="downloadGrades">下载成绩 Excel</el-button>
+            <el-button type="primary" :disabled="!canDownload" @click="downloadGrades">下载成绩 Excel</el-button>
           </div>
           <div class="download-card">
             <h3>班级分析</h3>
             <p>包含分析概览、分数段分布、评分项得分率、及格情况、人机评分差值和图形分析。</p>
-            <el-button @click="downloadAnalysis">下载班级分析 Excel</el-button>
+            <el-button :disabled="!canDownload" @click="downloadAnalysis">下载班级分析 Excel</el-button>
           </div>
         </div>
       </el-card>
@@ -217,6 +223,7 @@ import { useRoute } from 'vue-router'
 import { api } from '@/api/client'
 import GradingTaskSelectPanel from '@/components/GradingTaskSelectPanel.vue'
 import TaskFlowNav from '@/components/TaskFlowNav.vue'
+import ScoringQualityPanel from '@/components/ScoringQualityPanel.vue'
 import { isTaskActive } from '@/utils/taskStatus'
 
 const modeOptions = [
@@ -227,6 +234,11 @@ const modeOptions = [
 const selectedTask = ref(null)
 const mode = ref('reviewed_only')
 const loadingData = ref(false)
+const loadedContext = ref(null)
+let requestSequence = 0
+let disposed = false
+const canDownload = computed(() => !disposed && !loadingData.value && selectedTask.value
+  && loadedContext.value?.taskId === selectedTask.value.id && loadedContext.value?.mode === mode.value)
 const route = useRoute()
 const activeTab = ref(String(route.query.tab || 'select'))
 const preview = reactive({ summary: {}, grades: [], items: [], unfinished: [] })
@@ -262,35 +274,50 @@ const summaryCards = computed(() => {
 })
 
 async function selectTask(row) {
-  if (!row || !isActiveTask(row)) {
-    selectedTask.value = null
-    resetData()
+  if (disposed) return
+  if (row && selectedTask.value?.id === row.id) {
+    selectedTask.value = row
     return
   }
-  if (selectedTask.value?.id === row.id) return
-  selectedTask.value = row
+  requestSequence++
+  selectedTask.value = row || null
+  loadingData.value = false
   resetData()
-  await loadExportData()
+  if (row) await loadExportData()
+}
+
+function isCurrentRequest(sequence, taskId, selectedMode) {
+  return !disposed && sequence === requestSequence && selectedTask.value?.id === taskId && mode.value === selectedMode
 }
 
 async function loadExportData() {
   if (!selectedTask.value) return
+  const taskId = selectedTask.value.id
+  const selectedMode = mode.value
+  const sequence = ++requestSequence
   loadingData.value = true
+  resetData()
   try {
     const [previewResult, analysisResult] = await Promise.all([
-      api.getExportPreview(selectedTask.value.id, mode.value),
-      api.getClassAnalysis(selectedTask.value.id, mode.value)
+      api.getExportPreview(taskId, selectedMode),
+      api.getClassAnalysis(taskId, selectedMode)
     ])
+    if (!isCurrentRequest(sequence, taskId, selectedMode)) return
     Object.assign(preview, previewResult.data || { summary: {}, grades: [], items: [], unfinished: [] })
     Object.assign(analysis, analysisResult.data || { summary: {}, distribution: [], rubric_analysis: [], pass_fail: [], ai_diff: [] })
     await nextTick()
+    if (!isCurrentRequest(sequence, taskId, selectedMode)) return
     renderCharts()
+    loadedContext.value = { taskId, mode: selectedMode }
+  } catch {
+    if (isCurrentRequest(sequence, taskId, selectedMode)) resetData()
   } finally {
-    loadingData.value = false
+    if (isCurrentRequest(sequence, taskId, selectedMode)) loadingData.value = false
   }
 }
 
 function resetData() {
+  loadedContext.value = null
   Object.assign(preview, { summary: {}, grades: [], items: [], unfinished: [] })
   Object.assign(analysis, { summary: {}, distribution: [], rubric_analysis: [], pass_fail: [], ai_diff: [] })
   disposeCharts()
@@ -301,11 +328,11 @@ function valueOrDash(value) {
 }
 
 function downloadGrades() {
-  if (selectedTask.value) window.open(api.gradesExcelUrl(selectedTask.value.id, mode.value), '_blank')
+  if (canDownload.value) window.open(api.gradesExcelUrl(loadedContext.value.taskId, loadedContext.value.mode), '_blank')
 }
 
 function downloadAnalysis() {
-  if (selectedTask.value) window.open(api.analysisExcelUrl(selectedTask.value.id, mode.value), '_blank')
+  if (canDownload.value) window.open(api.analysisExcelUrl(loadedContext.value.taskId, loadedContext.value.mode), '_blank')
 }
 
 function renderCharts() {
@@ -429,8 +456,17 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  requestSequence++
   window.removeEventListener('resize', resizeCharts)
   disposeCharts()
+})
+
+watch(activeTab, async (tab) => {
+  if (tab !== 'analysis') return
+  const sequence = requestSequence
+  await nextTick()
+  if (!disposed && sequence === requestSequence && activeTab.value === 'analysis' && canDownload.value) renderCharts()
 })
 </script>
 

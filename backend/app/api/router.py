@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from app.api.routes import ai_providers, archives, classes, courses, experiments, exports, grading_tasks, health, reviews, rubrics, scoring, students, submissions, system_data
+from app.api.routes import ai_providers, archives, classes, courses, experiments, exports, grading_tasks, health, maintenance, reviews, rubrics, scoring, students, submissions, system_data
 
 
 api_router = APIRouter()
@@ -20,3 +20,4 @@ api_router.include_router(scoring.router, prefix="/scoring", tags=["AI 初评"])
 api_router.include_router(reviews.router, prefix="/reviews", tags=["教师复核"])
 api_router.include_router(exports.router, prefix="/exports", tags=["成绩导出与分析"])
 api_router.include_router(system_data.router, prefix="/system-data", tags=["系统数据管理"])
+api_router.include_router(maintenance.router, prefix="/system-data", tags=["运行维护"])

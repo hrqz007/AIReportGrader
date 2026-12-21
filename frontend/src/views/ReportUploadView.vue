@@ -12,6 +12,7 @@
         <GradingTaskSelectPanel
           description="先按学期、课程、教学班和实验任务缩小范围，再选择需要上传报告的批改任务。默认只显示进行中的任务。"
           :initial-task-id="route.query.task_id"
+          :disabled="busy"
           @change="selectTask"
         />
 
@@ -56,7 +57,7 @@
         </div>
       </template>
 
-      <el-upload v-model:file-list="fileList" drag multiple accept=".docx,.doc,.pdf" :auto-upload="false">
+      <el-upload v-model:file-list="fileList" drag multiple accept=".docx,.doc,.pdf" :auto-upload="false" :disabled="busy">
         <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
         <div class="el-upload__text">将实验报告拖到此处，或点击选择文件</div>
         <template #tip>
@@ -65,8 +66,8 @@
       </el-upload>
 
       <div class="button-row">
-        <el-button type="primary" :loading="uploading" :disabled="fileList.length === 0" @click="uploadReports">上传报告</el-button>
-        <el-button :disabled="fileList.length === 0 || uploading" @click="fileList = []">清空待上传列表</el-button>
+        <el-button type="primary" :loading="uploading" :disabled="busy || fileList.length === 0" @click="uploadReports">上传报告</el-button>
+        <el-button :disabled="fileList.length === 0 || busy" @click="fileList = []">清空待上传列表</el-button>
       </div>
 
       <el-table v-if="uploadResults.length" class="mt" :data="uploadResults" border stripe>
@@ -96,13 +97,13 @@
             <strong>提交记录与人工匹配</strong>
             <div class="muted">勾选多条记录可批量删除；点击任意行可在下方进行人工绑定、重复提交确认或单条删除。</div>
           </div>
-          <el-button :loading="loadingSubmissions" @click="loadSubmissions">刷新提交记录</el-button>
+          <el-button :loading="loadingSubmissions" :disabled="busy" @click="loadSubmissions">刷新提交记录</el-button>
         </div>
       </template>
 
       <el-row :gutter="16" class="mb">
         <el-col :span="10">
-          <el-select v-model="matchStatus" style="width: 100%" @change="loadSubmissions">
+          <el-select v-model="matchStatus" :disabled="busy" style="width: 100%" @change="loadSubmissions">
             <el-option label="全部" value="全部" />
             <el-option label="已匹配" value="已匹配" />
             <el-option label="未匹配" value="未匹配" />
@@ -123,17 +124,18 @@
 
       <el-table
         ref="submissionTableRef"
+        v-loading="loadingSubmissions"
         :data="submissions"
         border
         stripe
         row-key="id"
         highlight-current-row
         empty-text="当前批改任务暂无提交记录"
-        @selection-change="selectedSubmissionRows = $event"
+        @selection-change="selectSubmissionRows"
         @current-change="selectSubmission"
         @row-click="selectSubmission"
       >
-        <el-table-column type="selection" width="48" />
+        <el-table-column type="selection" width="48" :selectable="() => !busy && !loadingSubmissions" />
         <el-table-column prop="original_filename" label="原始文件名" min-width="220" show-overflow-tooltip />
         <el-table-column prop="parsed_student_no" label="解析学号" width="120" />
         <el-table-column prop="parsed_student_name" label="解析姓名" width="100" />
@@ -150,7 +152,7 @@
       </el-table>
 
       <div class="button-row">
-        <el-button type="danger" plain :disabled="selectedSubmissionRows.length === 0" @click="batchDelete">
+        <el-button type="danger" plain :disabled="busy || loadingSubmissions || selectedSubmissionRows.length === 0" @click="batchDelete">
           批量删除选中记录
         </el-button>
         <span class="muted">已选 {{ selectedSubmissionRows.length }} 条。删除只移除提交记录，不删除 uploads 中的原始文件；已复核报告不能删除。</span>
@@ -176,6 +178,7 @@
           <el-form-item label="手动绑定到课程名单中的学生">
             <SearchTablePicker
               v-model="manualStudentId"
+              :disabled="busy || loadingSubmissions"
               :items="courseStudentOptions"
               label-key="display_name"
               placeholder="选择当前课程名单中的学生"
@@ -185,16 +188,17 @@
           </el-form-item>
 
           <div class="button-row">
-            <el-button type="primary" :disabled="!manualStudentId" @click="bindStudent">绑定为该学生</el-button>
+            <el-button type="primary" :disabled="busy || loadingSubmissions || !manualStudentId" @click="bindStudent">绑定为该学生</el-button>
             <el-button
               v-if="selectedSubmission.match_status === '重复提交' && selectedSubmission.student_id"
               type="warning"
               plain
+              :disabled="busy || loadingSubmissions"
               @click="confirmDuplicate"
             >
               确认使用此报告
             </el-button>
-            <el-button type="danger" plain @click="deleteCurrentSubmission">删除该提交记录</el-button>
+            <el-button type="danger" plain :disabled="busy || loadingSubmissions" @click="deleteCurrentSubmission">删除该提交记录</el-button>
           </div>
 
           <el-alert
@@ -217,7 +221,7 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import { UploadFilled } from '@element-plus/icons-vue'
@@ -240,6 +244,13 @@ const manualStudentId = ref(null)
 const matchStatus = ref('全部')
 const uploading = ref(false)
 const loadingSubmissions = ref(false)
+const mutating = ref(false)
+const busy = computed(() => uploading.value || mutating.value)
+let taskSequence = 0
+let submissionsSequence = 0
+let summarySequence = 0
+let studentsSequence = 0
+let disposed = false
 const route = useRoute()
 const activeTab = ref(String(route.query.tab || 'select'))
 const { actionNotice, showNotice, clearNotice } = useActionNotice()
@@ -272,58 +283,99 @@ const summary = reactive({
 })
 
 async function selectTask(row) {
-  if (!row || !isActiveTask(row)) {
-    selectedTask.value = null
-    selectedSubmission.value = null
-    manualStudentId.value = null
-    submissions.value = []
-    uploadResults.value = []
-    resetSummary()
+  if (disposed) return
+  const task = row && isTaskActive(row) ? row : null
+  if (task && selectedTask.value?.id === task.id) {
+    selectedTask.value = task
     return
   }
-  if (selectedTask.value?.id === row.id) return
-  selectedTask.value = row
+  taskSequence++
+  submissionsSequence++
+  summarySequence++
+  studentsSequence++
+  selectedTask.value = task
+  submissions.value = []
+  courseStudents.value = []
+  fileList.value = []
   selectedSubmission.value = null
+  selectedSubmissionRows.value = []
   manualStudentId.value = null
   uploadResults.value = []
-  await Promise.all([loadSummary(), loadSubmissions(), loadCourseStudents()])
+  loadingSubmissions.value = false
+  clearNotice()
+  resetSummary()
+  if (task) await Promise.all([loadSubmissions(), loadCourseStudents()])
+}
+
+function isCurrentTask(taskId, sequence) {
+  return !disposed && taskSequence === sequence && selectedTask.value?.id === taskId
 }
 
 async function loadSummary() {
   if (!selectedTask.value) return
-  const result = await api.getTaskSummary(selectedTask.value.id)
-  Object.assign(summary, result.data || {})
+  const taskId = selectedTask.value.id
+  const context = taskSequence
+  const sequence = ++summarySequence
+  try {
+    const result = await api.getTaskSummary(taskId)
+    if (isCurrentTask(taskId, context) && sequence === summarySequence) Object.assign(summary, result.data || {})
+  } catch {
+    // Request errors are presented by the shared API client.
+  }
 }
 
 async function loadSubmissions() {
   if (!selectedTask.value) return
+  const taskId = selectedTask.value.id
+  const context = taskSequence
+  const status = matchStatus.value
+  const sequence = ++submissionsSequence
   loadingSubmissions.value = true
+  submissions.value = []
+  selectedSubmission.value = null
+  selectedSubmissionRows.value = []
+  manualStudentId.value = null
   try {
-    const result = await api.listSubmissions(selectedTask.value.id, matchStatus.value)
+    const result = await api.listSubmissions(taskId, status)
+    if (!isCurrentTask(taskId, context) || sequence !== submissionsSequence || status !== matchStatus.value) return
     submissions.value = result.data || []
-    if (selectedSubmission.value && !submissions.value.some((item) => item.id === selectedSubmission.value.id)) {
-      selectedSubmission.value = null
-      manualStudentId.value = null
-    }
     await loadSummary()
+  } catch {
+    // A failed or superseded request must not restore old actionable rows.
   } finally {
-    loadingSubmissions.value = false
+    if (isCurrentTask(taskId, context) && sequence === submissionsSequence) loadingSubmissions.value = false
   }
 }
 
 async function loadCourseStudents() {
   if (!selectedTask.value) return
-  const result = await api.listCourseStudents(selectedTask.value.course_id, selectedTask.value.class_id)
-  courseStudents.value = result.data || []
+  const task = selectedTask.value
+  const context = taskSequence
+  const sequence = ++studentsSequence
+  try {
+    const result = await api.listCourseStudents(task.course_id, task.class_id)
+    if (isCurrentTask(task.id, context) && sequence === studentsSequence) courseStudents.value = result.data || []
+  } catch {
+    // Request errors are presented by the shared API client.
+  }
 }
 
 function selectSubmission(row) {
-  selectedSubmission.value = row
-  manualStudentId.value = row?.student_id || null
+  if (busy.value || loadingSubmissions.value) return
+  const current = submissions.value.find((item) => item.id === row?.id) || null
+  selectedSubmission.value = current
+  manualStudentId.value = current?.student_id || null
+}
+
+function selectSubmissionRows(rows) {
+  if (busy.value || loadingSubmissions.value) return
+  selectedSubmissionRows.value = rows.filter((row) => submissions.value.some((item) => item.id === row.id))
 }
 
 async function uploadReports() {
-  if (!selectedTask.value) return
+  if (!selectedTask.value || !isTaskActive(selectedTask.value) || busy.value) return
+  const taskId = selectedTask.value.id
+  const context = taskSequence
   const rawFiles = fileList.value.map((item) => item.raw).filter(Boolean)
   if (rawFiles.length === 0) {
     showNotice('warning', '请先选择要上传的 .docx、.doc 或 .pdf 文件。')
@@ -331,57 +383,74 @@ async function uploadReports() {
   }
   uploading.value = true
   try {
-    const result = await api.uploadReports(selectedTask.value.id, rawFiles)
+    const result = await api.uploadReports(taskId, rawFiles)
+    if (!isCurrentTask(taskId, context)) return
     uploadResults.value = result.data || []
     showNotice('success', result.message || '上传处理完成。')
     fileList.value = []
     await loadSubmissions()
+  } catch {
+    // Request errors are presented by the shared API client.
   } finally {
     uploading.value = false
   }
 }
 
 async function bindStudent() {
-  if (!selectedSubmission.value || !manualStudentId.value) return
-  await api.updateSubmissionMatch(selectedSubmission.value.id, {
-    student_id: manualStudentId.value,
+  const submissionId = selectedSubmission.value?.id
+  const studentId = manualStudentId.value
+  if (!studentId || !courseStudents.value.some((student) => student.id === studentId)) return
+  await mutateSubmissions([submissionId], () => api.updateSubmissionMatch(submissionId, {
+    student_id: studentId,
     match_status: '已匹配'
-  })
-  showNotice('success', '已绑定学生。')
-  await loadSubmissions()
+  }), '已绑定学生。')
 }
 
 async function confirmDuplicate() {
-  if (!selectedSubmission.value) return
-  const result = await api.confirmDuplicateSubmission(selectedSubmission.value.id)
-  showNotice('success', result.message || '已确认使用该报告。')
-  await loadSubmissions()
+  const submissionId = selectedSubmission.value?.id
+  await mutateSubmissions([submissionId], () => api.confirmDuplicateSubmission(submissionId), '已确认使用该报告。')
 }
 
 async function deleteCurrentSubmission() {
-  if (!selectedSubmission.value) return
-  await ElMessageBox.confirm('确认删除当前提交记录？原始文件仍会保留在 uploads 目录中。', '删除确认', {
-    type: 'warning'
+  const row = selectedSubmission.value
+  if (!row) return
+  const submissionId = row.id
+  await mutateSubmissions([submissionId], () => api.deleteSubmission(submissionId), '提交记录已删除。', {
+    title: '删除确认',
+    message: `确认删除“${row.original_filename}”？原始文件仍会保留在 uploads 目录中。`
   })
-  await api.deleteSubmission(selectedSubmission.value.id)
-  showNotice('success', '提交记录已删除。')
-  selectedSubmission.value = null
-  manualStudentId.value = null
-  await loadSubmissions()
 }
 
 async function batchDelete() {
   const ids = selectedSubmissionRows.value.map((item) => item.id)
-  if (ids.length === 0) return
-  await ElMessageBox.confirm(`确认删除选中的 ${ids.length} 条提交记录？原始文件仍会保留在 uploads 目录中。已复核报告会被系统拦截，避免误删最终成绩。`, '批量删除确认', {
-    type: 'warning'
+  await mutateSubmissions(ids, () => api.batchDeleteSubmissions(ids), '提交记录已删除。', {
+    title: '批量删除确认',
+    message: `确认删除选中的 ${ids.length} 条提交记录？原始文件仍会保留在 uploads 目录中。已复核报告会被系统拦截，避免误删最终成绩。`
   })
-  const result = await api.batchDeleteSubmissions(ids)
-  showNotice('success', result.message || '提交记录已删除。')
-  selectedSubmission.value = null
-  selectedSubmissionRows.value = []
-  await loadSubmissions()
 }
+
+async function mutateSubmissions(ids, request, successMessage, confirmation = null) {
+  if (!selectedTask.value || !isTaskActive(selectedTask.value) || busy.value || loadingSubmissions.value) return
+  if (!ids.length || ids.some((id) => !submissions.value.some((row) => row.id === id))) return
+  const taskId = selectedTask.value.id
+  const context = taskSequence
+  mutating.value = true
+  try {
+    if (confirmation) await ElMessageBox.confirm(confirmation.message, confirmation.title, { type: 'warning' })
+    if (!isCurrentTask(taskId, context) || !isTaskActive(selectedTask.value)) return
+    if (ids.some((id) => !submissions.value.some((row) => row.id === id))) return
+    const result = await request()
+    if (!isCurrentTask(taskId, context)) return
+    showNotice('success', result.message || successMessage)
+    await loadSubmissions()
+  } catch {
+    // Cancellation is intentional; API failures are presented by the shared client.
+  } finally {
+    mutating.value = false
+  }
+}
+
+onBeforeUnmount(() => { disposed = true; taskSequence++ })
 
 function resetSummary() {
   Object.assign(summary, {

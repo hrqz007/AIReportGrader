@@ -40,6 +40,12 @@
     </el-card>
       </el-tab-pane>
 
+      <el-tab-pane label="日常自动备份" name="automatic">
+        <AutomaticBackupPanel v-if="activeTab === 'automatic'" />
+      </el-tab-pane>
+      <el-tab-pane label="运行诊断" name="diagnostics">
+        <DiagnosticsPanel v-if="activeTab === 'diagnostics'" />
+      </el-tab-pane>
       <el-tab-pane label="备份导出" name="backup">
     <el-card class="page-card">
       <template #header>
@@ -156,11 +162,14 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import { UploadFilled } from '@element-plus/icons-vue'
 import { api } from '@/api/client'
 import InlineActionNotice from '@/components/InlineActionNotice.vue'
+import AutomaticBackupPanel from '@/components/AutomaticBackupPanel.vue'
+import DiagnosticsPanel from '@/components/DiagnosticsPanel.vue'
 import { useActionNotice } from '@/composables/useActionNotice'
 
 const overview = reactive({ counts: {} })
@@ -171,7 +180,10 @@ const restoreValidation = ref(null)
 const restoreLoading = ref(false)
 const clearLoading = ref(false)
 const includeAIConfigsOnClear = ref(false)
-const activeTab = ref('overview')
+const route = useRoute()
+const allowedTabs = ['overview', 'automatic', 'diagnostics', 'backup', 'restore', 'clear']
+const activeTab = ref(allowedTabs.includes(route.query.tab) ? route.query.tab : 'overview')
+watch(() => route.query.tab, tab => { if (allowedTabs.includes(tab)) activeTab.value = tab })
 const { actionNotice, showNotice, clearNotice } = useActionNotice()
 const {
   actionNotice: restoreNotice,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from app.services.grading_task_service import get_grading_task
 
 REVIEW_DONE = "已复核"
 OBSOLETE_DUPLICATE = "重复作废"
+EFFECTIVE_MATCH_STATUSES = {"已匹配", "姓名不一致"}
+EXPORT_MODES = {"reviewed_only", "all_status"}
 
 
 def _loads_json(value: str | None, default: Any) -> Any:
@@ -40,6 +43,18 @@ def _safe_name(value: str | None) -> str:
     for char in '\\/:*?"<>|':
         text = text.replace(char, "_")
     return text or "未命名"
+
+
+def _score_or_none(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        score = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("导出成绩包含无效数字，请先核对评分记录。") from exc
+    if not math.isfinite(score) or score < 0:
+        raise ValueError("导出成绩必须为非负有限数字，请先核对评分记录。")
+    return round(score, 2)
 
 
 def _task_students(task: dict) -> list[dict]:
@@ -72,8 +87,11 @@ def _task_submissions(task_id: int) -> list[dict]:
         """
         SELECT
             s.*,
-            COALESCE(s.teacher_total_score, ts.total_score) AS final_teacher_total_score,
-            COALESCE(s.teacher_overall_comment, ts.feedback) AS final_teacher_comment,
+            CASE WHEN s.review_status = '已复核'
+                 THEN COALESCE(ts.total_score, s.teacher_total_score) END AS final_teacher_total_score,
+            CASE WHEN s.review_status = '未复核'
+                 THEN COALESCE(ts.total_score, s.teacher_total_score) END AS draft_teacher_total_score,
+            COALESCE(ts.feedback, s.teacher_overall_comment) AS final_teacher_comment,
             ts.item_scores_json,
             ts.reviewer_name,
             ts.confirmed_at AS teacher_confirmed_at
@@ -88,6 +106,51 @@ def _task_submissions(task_id: int) -> list[dict]:
 
 
 def _rubric_total(task_id: int) -> float:
+    snapshots: dict[int, list[dict]] = {}
+    for row in fetch_all(
+        """
+        SELECT a.submission_id, a.rubric_item_id, a.max_score
+        FROM ai_scores a JOIN submissions s ON s.id = a.submission_id
+        WHERE COALESCE(s.task_id, s.grading_task_id) = ?
+          AND s.match_status IN ('已匹配', '姓名不一致')
+        ORDER BY a.id
+        """,
+        (task_id,),
+    ):
+        snapshots.setdefault(int(row["submission_id"]), []).append(row)
+    for row in fetch_all(
+        """
+        SELECT ts.submission_id, ts.item_scores_json
+        FROM teacher_scores ts JOIN submissions s ON s.id = ts.submission_id
+        WHERE COALESCE(s.task_id, s.grading_task_id) = ?
+          AND s.match_status IN ('已匹配', '姓名不一致')
+        """,
+        (task_id,),
+    ):
+        submission_id = int(row["submission_id"])
+        if submission_id not in snapshots:
+            items = _loads_json(row.get("item_scores_json"), [])
+            if isinstance(items, list) and items:
+                snapshots[submission_id] = items
+
+    # A single task must not silently mix historical scoring specifications.
+    signatures = []
+    for items in snapshots.values():
+        signature = {}
+        for item in items:
+            if not isinstance(item, dict) or item.get("rubric_item_id") is None:
+                raise ValueError("历史评分快照缺少评分项标识，请先核对后导出。")
+            item_id = str(item["rubric_item_id"])
+            maximum = _score_or_none(item.get("max_score"))
+            if maximum is None or maximum <= 0 or item_id in signature:
+                raise ValueError("历史评分快照满分无效或评分项重复，请先核对后导出。")
+            signature[item_id] = maximum
+        signatures.append(signature)
+    if signatures:
+        if any(signature != signatures[0] for signature in signatures[1:]):
+            raise ValueError("该任务的历史评分快照满分不一致，不能使用混合评分标准进行统计。请先核对历史评分。")
+        return round(sum(signatures[0].values()), 2)
+
     row = fetch_one(
         """
         SELECT SUM(COALESCE(ri.max_score, 0)) AS total
@@ -101,19 +164,17 @@ def _rubric_total(task_id: int) -> float:
 
 
 def _pick_submission(submissions: list[dict]) -> dict | None:
-    if not submissions:
+    effective = [item for item in submissions if item.get("match_status") in EFFECTIVE_MATCH_STATUSES]
+    if not effective:
         return None
-    return sorted(
-        submissions,
-        key=lambda item: (
-            0 if item.get("review_status") == REVIEW_DONE else 1,
-            0 if item.get("final_teacher_total_score") is not None else 1,
-            -int(item.get("id") or 0),
-        ),
-    )[0]
+    if len(effective) > 1:
+        raise ValueError("同一学生在任务中存在多份有效提交，请先处理重复报告后导出。")
+    return effective[0]
 
 
 def build_export_data(task_id: int, mode: str = "reviewed_only") -> dict:
+    if mode not in EXPORT_MODES:
+        raise ValueError("不支持的导出模式，仅支持 reviewed_only 或 all_status。")
     task = get_grading_task(task_id)
     if not task:
         raise ValueError("未找到批改任务。")
@@ -122,9 +183,16 @@ def build_export_data(task_id: int, mode: str = "reviewed_only") -> dict:
     submissions = _task_submissions(task_id)
     by_student: dict[int, list[dict]] = {}
     unmatched_rows: list[dict] = []
+    roster_ids = {int(student["id"]) for student in students}
     for submission in submissions:
+        if submission.get("review_status") not in {"未复核", REVIEW_DONE}:
+            raise ValueError("报告复核状态无效，请先核对后导出。")
+        if submission.get("ai_status") not in {"未初评", "初评中", "初评完成", "初评失败"}:
+            raise ValueError("报告初评状态无效，请先核对后导出。")
+        if submission.get("match_status") not in EFFECTIVE_MATCH_STATUSES | {"未匹配", "重复提交"}:
+            raise ValueError("报告匹配状态无效，请先核对后导出。")
         student_id = submission.get("student_id")
-        if student_id is None:
+        if student_id not in roster_ids or submission.get("match_status") not in EFFECTIVE_MATCH_STATUSES:
             unmatched_rows.append(submission)
         else:
             by_student.setdefault(int(student_id), []).append(submission)
@@ -133,7 +201,7 @@ def build_export_data(task_id: int, mode: str = "reviewed_only") -> dict:
     item_rows: list[dict] = []
     unfinished_rows: list[dict] = []
     reviewed_scores: list[float] = []
-    ai_scores: list[float] = []
+    score_pairs: list[tuple[float, float]] = []
     item_score_values: dict[str, list[float]] = {}
     item_max_scores: dict[str, float] = {}
     item_modified_counts: dict[str, int] = {}
@@ -143,13 +211,18 @@ def build_export_data(task_id: int, mode: str = "reviewed_only") -> dict:
         submission = _pick_submission(by_student.get(student_id, []))
         review_status = (submission or {}).get("review_status") or "未提交"
         match_status = (submission or {}).get("match_status") or "未提交"
-        export_status = "已复核，可导出" if review_status == REVIEW_DONE else "未复核，不建议导出"
+        teacher_total = _score_or_none((submission or {}).get("final_teacher_total_score"))
+        draft_total = _score_or_none((submission or {}).get("draft_teacher_total_score"))
+        confirmed = review_status == REVIEW_DONE and teacher_total is not None
+        export_status = "已复核，可导出" if confirmed else "未复核，不建议导出"
+        if review_status == REVIEW_DONE and not confirmed:
+            export_status = "已复核但缺少确认成绩，请核对"
         if submission is None:
             export_status = "未提交"
         elif match_status not in ("已匹配", "姓名不一致"):
             export_status = match_status
 
-        if mode == "reviewed_only" and review_status != REVIEW_DONE:
+        if mode == "reviewed_only" and not confirmed:
             unfinished_rows.append(
                 {
                     "学号": student.get("student_no") or "",
@@ -161,8 +234,7 @@ def build_export_data(task_id: int, mode: str = "reviewed_only") -> dict:
             )
             continue
 
-        teacher_total = (submission or {}).get("final_teacher_total_score")
-        ai_total = (submission or {}).get("ai_total_score")
+        ai_total = _score_or_none((submission or {}).get("ai_total_score")) if (submission or {}).get("ai_status") == "初评完成" else None
         row = {
             "学号": student.get("student_no") or "",
             "姓名": student.get("student_name") or student.get("name") or "",
@@ -172,20 +244,22 @@ def build_export_data(task_id: int, mode: str = "reviewed_only") -> dict:
             "教学班": task.get("class_name") or "",
             "实验任务": task.get("experiment_name") or "",
             "AI建议总分": round(_to_float(ai_total), 2) if ai_total is not None else "",
-            "教师确认总分": round(_to_float(teacher_total), 2) if teacher_total is not None else "",
+            "教师确认总分": teacher_total if confirmed else "",
+            "教师暂存总分": draft_total if draft_total is not None else "",
             "复核状态": review_status,
             "导出状态": export_status,
-            "教师总评": (submission or {}).get("final_teacher_comment") or "",
+            "教师总评": ((submission or {}).get("final_teacher_comment") or "") if confirmed else "",
+            "教师暂存总评": ((submission or {}).get("final_teacher_comment") or "") if draft_total is not None else "",
             "提交文件名": (submission or {}).get("original_filename") or "",
             "匹配状态": match_status,
-            "复核时间": (submission or {}).get("reviewed_at") or (submission or {}).get("teacher_confirmed_at") or "",
+            "复核时间": ((submission or {}).get("reviewed_at") or (submission or {}).get("teacher_confirmed_at") or "") if confirmed else "",
         }
         grade_rows.append(row)
 
-        if review_status == REVIEW_DONE and teacher_total is not None:
-            reviewed_scores.append(_to_float(teacher_total))
+        if confirmed:
+            reviewed_scores.append(teacher_total)
             if ai_total is not None:
-                ai_scores.append(_to_float(ai_total))
+                score_pairs.append((teacher_total, ai_total))
 
         teacher_items = _loads_json((submission or {}).get("item_scores_json"), [])
         item_row = {"学号": row["学号"], "姓名": row["姓名"], "班级": row["班级"], "匿名编号": row["匿名编号"], "复核状态": review_status}
@@ -197,15 +271,15 @@ def build_export_data(task_id: int, mode: str = "reviewed_only") -> dict:
                 score_value = round(_to_float(item.get("teacher_score")), 2)
                 ai_value = round(_to_float(item.get("ai_score")), 2)
                 max_value = round(_to_float(item.get("max_score")), 2)
-                item_row[item_name] = score_value
+                item_row[item_name if confirmed else f"{item_name}暂存分"] = score_value
                 item_row[f"{item_name}备注"] = item.get("teacher_comment") or ""
                 item_row[f"{item_name}AI建议分"] = ai_value
-                if review_status == REVIEW_DONE:
+                if confirmed:
                     item_score_values.setdefault(item_name, []).append(score_value)
                     item_max_scores[item_name] = max_value
                     if bool(item.get("is_modified")) or abs(score_value - ai_value) > 0.001:
                         item_modified_counts[item_name] = item_modified_counts.get(item_name, 0) + 1
-        if mode != "reviewed_only" or review_status == REVIEW_DONE:
+        if mode != "reviewed_only" or confirmed:
             item_rows.append(item_row)
 
         if export_status != "已复核，可导出":
@@ -236,7 +310,7 @@ def build_export_data(task_id: int, mode: str = "reviewed_only") -> dict:
         "最低分": round(min(reviewed_scores), 2) if reviewed_scores else None,
         "中位数": round(float(pd.Series(reviewed_scores).median()), 2) if reviewed_scores else None,
         "及格率": round(sum(1 for score in reviewed_scores if score >= pass_line) / reviewed_count * 100, 2) if reviewed_count else None,
-        "人与AI平均差值": round(sum((t - a) for t, a in zip(reviewed_scores, ai_scores)) / len(ai_scores), 2) if ai_scores else None,
+        "人与AI平均差值": round(sum(t - a for t, a in score_pairs) / len(score_pairs), 2) if score_pairs else None,
     }
 
     distribution = []

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from app.core.config import ensure_runtime_dirs, get_db_path
+
+SCHEMA_VERSION = 1
+_init_lock = threading.RLock()
+_initialized_files: dict[str, int] = {}
 
 
 SCHEMA_SQL = """
@@ -175,6 +180,7 @@ CREATE TABLE IF NOT EXISTS submissions (
     ai_scored_at TEXT,
     teacher_total_score REAL,
     teacher_overall_comment TEXT,
+    row_revision INTEGER NOT NULL DEFAULT 0,
     reviewed_at TEXT,
     uploaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -209,26 +215,69 @@ CREATE TABLE IF NOT EXISTS teacher_scores (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS scoring_jobs (
+    id TEXT PRIMARY KEY,
+    task_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    submission_ids_json TEXT NOT NULL,
+    total INTEGER NOT NULL DEFAULT 0,
+    processed INTEGER NOT NULL DEFAULT 0,
+    success INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    results_json TEXT NOT NULL DEFAULT '[]',
+    current_submission_id INTEGER,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 """
+
+
+class _ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
 
 
 def get_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
     ensure_runtime_dirs()
     path = Path(db_path) if db_path else get_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=15, factory=_ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
-def init_db() -> Path:
+def init_db(force: bool = False) -> Path:
     ensure_runtime_dirs()
     path = get_db_path()
-    with get_connection(path) as conn:
-        conn.executescript(SCHEMA_SQL)
-        run_compatibility_migrations(conn)
-        conn.commit()
+    key = str(path.resolve())
+    with _init_lock:
+        if not force and path.exists() and _initialized_files.get(key) == path.stat().st_ino:
+            return path
+        with get_connection(path) as conn:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version > SCHEMA_VERSION:
+                raise ValueError("数据库版本高于当前程序，请使用对应版本的实验智评打开。")
+            conn.executescript(SCHEMA_SQL)
+            if version < SCHEMA_VERSION:
+                run_compatibility_migrations(conn)
+                _add_column_if_missing(conn, "submissions", "row_revision", "INTEGER NOT NULL DEFAULT 0")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_submissions_task_student ON submissions(task_id, student_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_submissions_grading_task ON submissions(grading_task_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_scores_submission ON ai_scores(submission_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_rubric_experiment ON rubric_items(experiment_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_task ON scoring_jobs(task_id, created_at)")
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.commit()
+        _initialized_files[key] = path.stat().st_ino
     return path
 
 

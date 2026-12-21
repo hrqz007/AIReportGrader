@@ -2,9 +2,29 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Query
 
-from app.services import scoring_service
+from app.services import scoring_service, scoring_job_service, scoring_quality_service
 
 router = APIRouter()
+
+
+@router.get("/quality/{task_id}")
+def score_quality(task_id: int, tolerance: float = Query(default=5, ge=0, le=100), sample_ids: str | None = Query(default=None, max_length=20000)):
+    selected = None
+    if sample_ids is not None:
+        try:
+            selected = list(dict.fromkeys(int(item) for item in sample_ids.split(",")))
+        except ValueError:
+            raise ValueError("样本编号格式不正确。")
+    return {"ok": True, "data": scoring_quality_service.analyze_task(task_id, tolerance, selected)}
+
+
+@router.get("/settings")
+def get_scoring_settings() -> dict:
+    return {"ok": True, "data": {
+        "prompt_version": scoring_service.PROMPT_TEMPLATE_VERSION,
+        "max_text_chars": scoring_service.MAX_TEXT_CHARS,
+        "max_output_tokens": scoring_service.MAX_OUTPUT_TOKENS,
+    }}
 
 
 @router.get("/summary/{task_id}")
@@ -42,13 +62,28 @@ def score_task(
     use_vision: bool = Query(default=False),
     image_mode: str = Query(default="first_3"),
 ) -> dict:
-    result = scoring_service.score_task(
+    result = scoring_job_service.submit_job(
         task_id,
         rescore_completed=rescore_completed,
         use_vision=use_vision,
         image_mode=image_mode,
     )
-    return {"ok": True, "message": f"批量初评完成：成功 {result['success']} 份，失败 {result['failed']} 份，跳过 {result['skipped']} 份。", "data": result}
+    return {"ok": True, "message": "批量初评已提交，可查看实时进度。", "data": result}
+
+
+@router.get("/jobs/{job_id}")
+def get_scoring_job(job_id: str) -> dict:
+    return {"ok": True, "data": scoring_job_service.get_job(job_id)}
+
+
+@router.get("/tasks/{task_id}/latest-job")
+def latest_scoring_job(task_id: int) -> dict:
+    return {"ok": True, "data": scoring_job_service.latest_job(task_id)}
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_scoring_job(job_id: str) -> dict:
+    return {"ok": True, "message": "已请求停止，正在处理的单份报告完成后停止。", "data": scoring_job_service.cancel_job(job_id)}
 
 
 @router.post("/submissions/{submission_id}/reset")

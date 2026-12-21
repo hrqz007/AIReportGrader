@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from app.db.database import fetch_all, get_connection, sqlite_utc_to_local_text
-from app.services.grading_task_service import TASK_ACTIVE, TASK_ARCHIVED, TASK_ENDED
+from app.services.grading_task_service import TASK_ACTIVE, TASK_ARCHIVED, TASK_ENDED, _assert_no_running_scoring
 
 
 def list_course_class_archive_units(
@@ -131,6 +131,14 @@ def _update_course_class_task_status(
 ) -> dict:
     placeholders = ",".join("?" for _ in source_statuses)
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if target_status == TASK_ARCHIVED:
+            tasks = conn.execute(
+                f"SELECT id FROM grading_tasks WHERE course_id = ? AND class_id = ? AND status IN ({placeholders})",
+                (course_id, class_id, *source_statuses),
+            ).fetchall()
+            for task in tasks:
+                _assert_no_running_scoring(conn, task["id"])
         cursor = conn.execute(
             f"""
             UPDATE grading_tasks

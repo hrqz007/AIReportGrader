@@ -63,20 +63,20 @@
           </div>
         </div>
           <div class="mode-note">
-          调用方式：OpenAI SDK + 流式输出；评分模式：快速评分；Prompt 模板版本：scoring_prompt_v2.2；批量截图策略：{{ batchUseVisionScoring ? (batchImageMode === 'first_3' ? '每份报告前 3 张' : '每份报告全部截图') : '不发送截图' }}；最大发送报告文本：6000 字符；最大输出：2048 tokens。
+          Prompt 模板：{{ scoringSettings?.prompt_version || '读取中' }}；批量截图：{{ batchUseVisionScoring ? (batchImageMode === 'first_3' ? '每份报告前 3 张' : '每份报告全部截图') : '不发送' }}；报告文本上限：{{ scoringSettings?.max_text_chars ?? '-' }} 字符；输出上限：{{ scoringSettings?.max_output_tokens ?? '-' }} tokens。
         </div>
       </div>
 
       <div class="vision-settings mt">
         <div class="setting-line">
-          <el-checkbox v-model="batchUseVisionScoring" :disabled="!visionAvailable">
+          <el-checkbox v-model="batchUseVisionScoring" :disabled="!visionAvailable || batchScoring">
             批量初评启用截图识别 / 图文评分
           </el-checkbox>
           <span class="muted" v-if="!visionAvailable">当前默认 AI 配置未启用视觉模型，不能发送截图。</span>
         </div>
-        <el-radio-group v-model="batchImageMode" :disabled="!batchUseVisionScoring">
-          <el-radio-button label="first_3">前 3 张截图</el-radio-button>
-          <el-radio-button label="all">全部截图</el-radio-button>
+        <el-radio-group v-model="batchImageMode" :disabled="!batchUseVisionScoring || batchScoring">
+          <el-radio-button value="first_3">前 3 张截图</el-radio-button>
+          <el-radio-button value="all">全部截图</el-radio-button>
         </el-radio-group>
         <el-alert
           v-if="batchUseVisionScoring"
@@ -115,20 +115,36 @@
       </div>
 
       <div class="button-row">
-        <el-button type="primary" :loading="batchScoring" :disabled="!defaultConfig || aiSummary.parsed === 0" @click="scoreTask(false)">
+        <el-button type="primary" :loading="startingJob" :disabled="batchScoring || !!singleScoringId || !defaultConfig || aiSummary.parsed === 0" @click="scoreTask(false)">
           批量初评
         </el-button>
-        <el-button :loading="batchScoring" :disabled="!defaultConfig || aiSummary.parsed === 0" @click="scoreTask(true)">
+        <el-button :disabled="batchScoring || !!singleScoringId || !defaultConfig || aiSummary.parsed === 0" @click="scoreTask(true)">
           重新初评已完成报告
         </el-button>
       </div>
 
-      <el-alert
-        class="mt"
-        type="info"
-        :closable="false"
-        title="批量初评只处理已匹配或姓名不一致、且已完成解析与脱敏的报告。未匹配、重复提交和重复作废记录不会进入 AI 初评。"
-      />
+      <section v-if="scoringJob" class="job-progress mt" aria-live="polite">
+        <div class="toolbar">
+          <strong><el-icon v-if="jobActive" class="is-loading"><Loading /></el-icon> {{ jobStatusLabel }}</strong>
+          <el-button v-if="jobActive" :loading="cancellingJob" :disabled="!!scoringJob.cancel_requested" @click="cancelJob">
+            {{ scoringJob.cancel_requested ? '等待当前报告完成' : '停止后续初评' }}
+          </el-button>
+          <el-button v-if="pollError" @click="pollJob">重新连接</el-button>
+        </div>
+        <el-progress :percentage="jobPercentage" :status="scoringJob.status === 'failed' ? 'exception' : undefined" />
+        <div class="muted">已处理 {{ scoringJob.processed }} / {{ scoringJob.total }} 份；成功 {{ scoringJob.success }}，失败 {{ scoringJob.failed }}，跳过 {{ scoringJob.skipped }}。</div>
+        <div v-if="jobActive" class="muted">进度已保存，刷新页面不影响当前批量任务。关闭系统会中断任务。</div>
+        <el-alert v-if="pollError || scoringJob.error" :title="pollError || scoringJob.error" type="warning" :closable="false" />
+        <el-collapse v-if="jobProblems.length">
+          <el-collapse-item :title="`失败及跳过记录（${jobProblems.length}）`">
+            <el-table :data="jobProblems" max-height="300" border>
+              <el-table-column prop="filename" label="报告" min-width="180" />
+              <el-table-column prop="message" label="处理结果" min-width="260" />
+            </el-table>
+          </el-collapse-item>
+        </el-collapse>
+      </section>
+      <el-alert class="mt" type="info" :closable="false" title="批量初评仅处理已匹配或姓名不一致且解析完成的报告；已有教师评分的报告会跳过。" />
     </el-card>
       </el-tab-pane>
 
@@ -193,7 +209,7 @@
             <el-button size="small" :loading="singleScoringId === row.id" :disabled="!canScore(row)" @click.stop="scoreOne(row)">
               初评
             </el-button>
-            <el-button size="small" :disabled="row.ai_status === '未初评'" @click.stop="resetAI(row)">重置</el-button>
+            <el-button size="small" :loading="resettingId === row.id" :disabled="batchScoring || !!singleScoringId || !!resettingId || row.ai_status === '未初评'" @click.stop="resetAI(row)">重置</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -238,9 +254,9 @@
               <span class="muted" v-if="!visionAvailable">当前默认 AI 配置未启用视觉模型，不能发送截图。</span>
             </div>
             <el-radio-group v-model="imageMode" :disabled="!useVisionScoring">
-              <el-radio-button label="first_3">前 3 张截图</el-radio-button>
-              <el-radio-button label="all">全部截图</el-radio-button>
-              <el-radio-button label="custom">自选截图</el-radio-button>
+              <el-radio-button value="first_3">前 3 张截图</el-radio-button>
+              <el-radio-button value="all">全部截图</el-radio-button>
+              <el-radio-button value="custom">自选截图</el-radio-button>
             </el-radio-group>
           </div>
 
@@ -290,7 +306,7 @@
                 <el-checkbox
                   v-if="imageMode === 'custom'"
                   v-model="selectedImageIndices"
-                  :label="index + 1"
+                  :value="index + 1"
                   :disabled="!useVisionScoring"
                 >
                   发送给 AI
@@ -360,9 +376,10 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
+import { Loading } from '@element-plus/icons-vue'
 import { api } from '@/api/client'
 import InlineActionNotice from '@/components/InlineActionNotice.vue'
 import GradingTaskSelectPanel from '@/components/GradingTaskSelectPanel.vue'
@@ -375,8 +392,23 @@ const selectedTask = ref(null)
 const selectedDetail = ref(null)
 const aiScores = ref([])
 const defaultConfig = ref(null)
+const scoringSettings = ref(null)
 const testing = ref(false)
-const batchScoring = ref(false)
+const startingJob = ref(false)
+const scoringJob = ref(null)
+const cancellingJob = ref(false)
+const pollError = ref('')
+const resettingId = ref(null)
+let jobTimer = null
+let viewGeneration = 0
+let detailGeneration = 0
+let listGeneration = 0
+let disposed = false
+const jobActive = computed(() => ['queued', 'running'].includes(scoringJob.value?.status))
+const batchScoring = computed(() => startingJob.value || jobActive.value)
+const jobPercentage = computed(() => scoringJob.value?.total ? Math.round(100 * scoringJob.value.processed / scoringJob.value.total) : 0)
+const jobProblems = computed(() => (scoringJob.value?.results || []).filter((row) => !row.ok || row.skipped))
+const jobStatusLabel = computed(() => ({ queued: '等待初评', running: '正在初评', completed: '批量处理结束', cancelled: '已停止', interrupted: '上次初评被中断', failed: '批量任务失败' })[scoringJob.value?.status] || '')
 const singleScoringId = ref(null)
 const loadingSubmissions = ref(false)
 const aiStatusFilter = ref('')
@@ -420,12 +452,20 @@ const estimatedImageCount = computed(() => {
 const visionAvailable = computed(() => Boolean(defaultConfig.value?.supports_vision && (defaultConfig.value?.vision_model || defaultConfig.value?.text_model)))
 
 async function loadDefaultConfig() {
-  const configResult = await api.getDefaultAIProvider()
+  const [configResult, settingsResult] = await Promise.all([api.getDefaultAIProvider(), api.getScoringSettings()])
+  if (disposed) return
   defaultConfig.value = configResult.data
+  scoringSettings.value = settingsResult.data
 }
 
 async function selectTask(row) {
-  if (!row || !isActiveTask(row)) {
+  if (row && selectedTask.value?.id === row.id && isTaskActive(row)) return
+  viewGeneration += 1
+  detailGeneration += 1
+  clearTimeout(jobTimer)
+  scoringJob.value = null
+  pollError.value = ''
+  if (!row || !isTaskActive(row)) {
     selectedTask.value = null
     selectedDetail.value = null
     aiScores.value = []
@@ -433,11 +473,16 @@ async function selectTask(row) {
     resetSummary()
     return
   }
-  if (selectedTask.value?.id === row.id) return
   selectedTask.value = row
   selectedDetail.value = null
   aiScores.value = []
   await refreshTaskData()
+  if (selectedTask.value?.id !== row.id) return
+  const generation = viewGeneration
+  const result = await api.latestScoringJob(row.id)
+  if (generation !== viewGeneration || disposed) return
+  scoringJob.value = result.data
+  schedulePoll()
 }
 
 async function refreshTaskData() {
@@ -447,22 +492,27 @@ async function refreshTaskData() {
 
 async function loadSubmissions() {
   if (!selectedTask.value) return
+  const taskId = selectedTask.value.id
+  const requestId = ++listGeneration
   loadingSubmissions.value = true
   try {
-    const result = await api.listSubmissions(selectedTask.value.id)
+    const result = await api.listSubmissions(taskId)
+    if (selectedTask.value?.id !== taskId || requestId !== listGeneration || disposed) return
     submissions.value = result.data || []
     if (selectedDetail.value && !submissions.value.some((item) => item.id === selectedDetail.value.id)) {
       selectedDetail.value = null
       aiScores.value = []
     }
   } finally {
-    loadingSubmissions.value = false
+    if (requestId === listGeneration) loadingSubmissions.value = false
   }
 }
 
 async function loadAISummary() {
   if (!selectedTask.value) return
-  const result = await api.getAISummary(selectedTask.value.id)
+  const taskId = selectedTask.value.id
+  const result = await api.getAISummary(taskId)
+  if (selectedTask.value?.id !== taskId || disposed) return
   Object.assign(aiSummary, result.data || {})
 }
 
@@ -481,21 +531,59 @@ async function testDefault() {
 }
 
 async function scoreTask(rescoreCompleted) {
-  if (!selectedTask.value) return
+  if (!selectedTask.value || batchScoring.value || singleScoringId.value) return
+  const taskId = selectedTask.value.id
+  const generation = viewGeneration
   if (rescoreCompleted) {
-    await ElMessageBox.confirm('确认重新初评已完成报告？原有 AI 分项建议分会被覆盖。', '重新初评确认', {
-      type: 'warning'
-    })
+    try {
+      await ElMessageBox.confirm('重新初评将覆盖原有 AI 建议分。已有教师草稿或最终成绩的报告会跳过；重评这些报告前须先撤销教师复核。', '重新初评确认', { type: 'warning' })
+    } catch { return }
   }
-  batchScoring.value = true
+  if (generation !== viewGeneration) return
+  startingJob.value = true
   try {
-    const result = await api.scoreTask(selectedTask.value.id, rescoreCompleted, batchUseVisionScoring.value, batchImageMode.value)
-    const data = result.data || {}
-    showNotice('success', `批量初评完成：成功 ${data.success || 0} 份，失败 ${data.failed || 0} 份，跳过 ${data.skipped || 0} 份。`)
-    await refreshTaskData()
+    const result = await api.scoreTask(taskId, rescoreCompleted, batchUseVisionScoring.value, batchImageMode.value)
+    if (generation !== viewGeneration || disposed) return
+    scoringJob.value = result.data
+    showNotice('success', result.message || '批量初评已开始。')
+    schedulePoll()
   } finally {
-    batchScoring.value = false
+    startingJob.value = false
   }
+}
+
+function schedulePoll() {
+  clearTimeout(jobTimer)
+  if (!disposed && jobActive.value) jobTimer = setTimeout(pollJob, 1500)
+}
+
+async function pollJob() {
+  clearTimeout(jobTimer)
+  const id = scoringJob.value?.id
+  const generation = viewGeneration
+  if (!id || disposed) return
+  try {
+    const result = await api.getScoringJob(id)
+    if (disposed || generation !== viewGeneration || scoringJob.value?.id !== id) return
+    scoringJob.value = result.data
+    pollError.value = ''
+    await refreshTaskData()
+    if (!jobActive.value && generation === viewGeneration && selectedDetail.value) await selectSubmission(selectedDetail.value)
+  } catch {
+    if (generation === viewGeneration && !disposed) pollError.value = '暂时无法读取进度，请检查系统是否仍在运行。恢复连接后可继续查看。'
+  } finally {
+    if (generation === viewGeneration && !pollError.value) schedulePoll()
+  }
+}
+
+async function cancelJob() {
+  if (!scoringJob.value || cancellingJob.value) return
+  const id = scoringJob.value.id
+  cancellingJob.value = true
+  try {
+    const result = await api.cancelScoringJob(id)
+    if (scoringJob.value?.id === id) scoringJob.value = result.data
+  } finally { cancellingJob.value = false }
 }
 
 async function scoreOne(row) {
@@ -509,6 +597,8 @@ async function scoreOne(row) {
     return
   }
   singleScoringId.value = row.id
+  const generation = viewGeneration
+  const selectionGeneration = detailGeneration
   try {
     const result = await api.scoreSubmission(
       row.id,
@@ -517,33 +607,45 @@ async function scoreOne(row) {
       imageMode.value,
       imageMode.value === 'custom' ? selectedImageIndices.value : []
     )
+    if (generation !== viewGeneration || disposed) return
     if (result.ok) {
       showNotice('success', result.message || 'AI 初评完成。')
     } else {
       showNotice('error', result.message || 'AI 初评失败。')
     }
     await refreshTaskData()
-    await selectSubmission(row)
+    if (selectionGeneration === detailGeneration) await selectSubmission(row)
   } finally {
     singleScoringId.value = null
   }
 }
 
 async function resetAI(row) {
-  if (!row) return
-  await api.resetSubmissionAI(row.id)
-  showNotice('success', 'AI 状态已重置。')
-  await refreshTaskData()
-  await selectSubmission(row)
+  if (!row || resettingId.value || batchScoring.value || singleScoringId.value) return
+  try {
+    await ElMessageBox.confirm('重置会清除本报告的 AI 建议分。已有教师评分时，需先在教师复核中撤销复核。', '重置 AI 初评', { type: 'warning' })
+  } catch { return }
+  resettingId.value = row.id
+  const generation = viewGeneration
+  try {
+    const result = await api.resetSubmissionAI(row.id)
+    if (generation !== viewGeneration || disposed) return
+    showNotice(result.ok ? 'success' : 'warning', result.message || (result.ok ? 'AI 状态已重置。' : '未能重置。'))
+    await refreshTaskData()
+    if (selectedDetail.value?.id === row.id) await selectSubmission(row)
+  } finally { resettingId.value = null }
 }
 
 async function selectSubmission(row) {
+  const requestId = ++detailGeneration
+  const generation = viewGeneration
   if (!row) {
     selectedDetail.value = null
     aiScores.value = []
     return
   }
   const [detailResult, scoreResult] = await Promise.all([api.getSubmission(row.id), api.listAIScores(row.id)])
+  if (requestId !== detailGeneration || generation !== viewGeneration || disposed) return
   selectedDetail.value = detailResult.data
   aiScores.value = scoreResult.data || []
   selectedImageIndices.value = []
@@ -566,6 +668,8 @@ function shouldSendImage(index) {
 
 function canScore(row) {
   return (
+    !batchScoring.value && !singleScoringId.value && !resettingId.value &&
+    row?.ai_status !== '初评中' && row?.review_status !== '已复核' && row?.teacher_total_score == null &&
     !!defaultConfig.value &&
     ['已匹配', '姓名不一致'].includes(row?.match_status) &&
     row?.parse_status === '解析完成'
@@ -573,6 +677,8 @@ function canScore(row) {
 }
 
 function scoreBlockReason(row) {
+  if (row?.review_status === '已复核' || row?.teacher_total_score != null) return '该报告已有教师评分。重新初评前，请先到教师复核中撤销复核。'
+  if (batchScoring.value || singleScoringId.value || row?.ai_status === '初评中') return '初评正在进行，请等待当前操作完成。'
   if (!defaultConfig.value) return '当前没有默认 AI 配置，请先配置默认模型。'
   if (!['已匹配', '姓名不一致'].includes(row?.match_status)) {
     if (row?.match_status === '重复提交') return '该报告为重复提交，请先到“提交匹配”页面确认使用哪一份报告。'
@@ -642,6 +748,12 @@ function resetSummary() {
 }
 
 onMounted(loadDefaultConfig)
+onBeforeUnmount(() => {
+  disposed = true
+  viewGeneration += 1
+  detailGeneration += 1
+  clearTimeout(jobTimer)
+})
 </script>
 
 <style scoped>
@@ -688,8 +800,8 @@ onMounted(loadDefaultConfig)
 .ai-metric {
   padding: 14px 16px;
   border: 1px solid #d8e8f3;
-  border-radius: 12px;
-  background: linear-gradient(180deg, #fff 0%, #f3fbff 100%);
+  border-radius: 6px;
+  background: #fff;
 }
 
 .config-row span,
@@ -704,7 +816,7 @@ onMounted(loadDefaultConfig)
   display: block;
   margin-top: 8px;
   color: #0f4c81;
-  font-size: 22px;
+  font-size: 16px;
   line-height: 1.2;
   word-break: break-word;
 }
@@ -757,11 +869,11 @@ onMounted(loadDefaultConfig)
 }
 
 .image-select-panel {
-  border: 1px solid #d8e8f3;
-  border-radius: 14px;
-  background: #fbfdff;
-  padding: 14px;
+  border-top: 1px solid #d8e8f3;
+  padding-top: 20px;
 }
+
+.job-progress { display: grid; gap: 12px; padding-top: 20px; border-top: 1px solid #d8e8f3; }
 
 .panel-title {
   color: #08344f;
@@ -855,5 +967,9 @@ onMounted(loadDefaultConfig)
   .request-diagnostics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+@media (max-width: 600px) {
+  .config-row, .summary-grid, .request-diagnostics { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

@@ -1,4 +1,11 @@
 ﻿$ErrorActionPreference = "Stop"
+try {
+    [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {
+    # 编码设置为尽力处理；旧版主机不支持时仍继续启动。
+}
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Backend = Join-Path $Root "backend"
@@ -12,6 +19,11 @@ $PythonExe = $null
 $PipExe = $null
 $Url = "http://127.0.0.1:8000"
 $RunServer = Join-Path $Root "scripts\run_server.py"
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+$env:NO_COLOR = "1"
+$env:TERM = "dumb"
+$env:AIGRADER_STARTER_PRINTED = "1"
 
 function Find-BasePython {
     $py = Get-Command py -ErrorAction SilentlyContinue
@@ -49,13 +61,13 @@ Write-Host "=================================================="
 Write-Host " 实验智评 V2 启动器"
 Write-Host "=================================================="
 Write-Host ""
-Write-Host "项目目录：$Root"
+Write-Host "项目目录： $Root"
 Write-Host ""
 
 if (!(Test-Path $FrontendDist)) {
     Write-Host "[错误] 没有找到前端构建文件：$FrontendDist" -ForegroundColor Red
-    Write-Host "请先在开发机器上执行：frontend 目录下 npm install 和 npm run build。"
-    Write-Host "如果这是发给老师使用的压缩包，请确认压缩包中包含 frontend\dist 目录。"
+    Write-Host "请先在开发机器上执行：frontend 目录中 npm install 和 npm run build。"
+    Write-Host "如果这是发给教师使用的压缩包，请确认压缩包中包含 frontend\dist 目录。"
     exit 1
 }
 
@@ -63,7 +75,6 @@ if (Test-Path $RuntimePython) {
     Write-Host "[1/3] 检测到内置便携运行环境。"
     $PythonExe = $RuntimePython
     $PipExe = $RuntimePip
-    $env:PYTHONUTF8 = "1"
     $env:PYTHONNOUSERSITE = "1"
     $env:PATH = (Join-Path $Root "runtime\python") + ";" + (Join-Path $Root "runtime\python\Scripts") + ";" + $env:PATH
 } else {
@@ -107,11 +118,12 @@ if (!(Test-BackendDependencies -Python $PythonExe)) {
 }
 
 Write-Host "运行环境检查通过。"
-
+Write-Host ""
 Write-Host "[3/3] 正在启动实验智评 ..."
 Write-Host "系统网址：$Url"
 Write-Host "请不要关闭当前命令行窗口；关闭后系统会停止运行。"
 Write-Host "如果浏览器没有自动打开，请手动复制上面的系统网址访问。"
+Write-Host "服务启动过程中只显示必要信息，详细运行日志请查看：$Root\.runtime\server.log"
 Write-Host ""
 
 & $PythonExe $RunServer

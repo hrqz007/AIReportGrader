@@ -8,6 +8,8 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 from docx import Document
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 from PIL import Image
 
 
@@ -98,12 +100,18 @@ def parse_docx_text(file_path: str | Path) -> str:
         raise ValueError(f"无法读取 Word 文件：{exc}") from exc
 
     sections: list[str] = []
-    paragraphs = [paragraph.text.strip() for paragraph in document.paragraphs if paragraph.text.strip()]
-    if paragraphs:
-        sections.append("【段落文本】")
-        sections.extend(paragraphs)
-
-    for table_index, table in enumerate(document.tables, start=1):
+    table_index = 0
+    # Preserve paragraph/table order so evidence remains next to its explanation.
+    for element in document.element.body.iterchildren():
+        if element.tag.endswith('}p'):
+            text = Paragraph(element, document).text.strip()
+            if text:
+                sections.append(text)
+            continue
+        if not element.tag.endswith('}tbl'):
+            continue
+        table_index += 1
+        table = Table(element, document)
         table_lines: list[str] = []
         for row in table.rows:
             cells = [" ".join(cell.text.split()) for cell in row.cells]
@@ -137,10 +145,13 @@ def extract_docx_images(file_path: str | Path, output_dir: str | Path) -> list[s
                 raw_bytes = archive.read(media_name)
                 target = output_path / f"screenshot_{index:03d}.png"
                 try:
-                    image = Image.open(BytesIO(raw_bytes))
-                    image.save(target, format="PNG")
-                except Exception:
-                    target.write_bytes(raw_bytes)
+                    with Image.open(BytesIO(raw_bytes)) as image:
+                        image.convert("RGBA").save(target, format="PNG")
+                except Exception as exc:
+                    raise ValueError(
+                        f"报告图片 {Path(media_name).name} 无法转换为可用截图。"
+                        "请将该图片另存为 PNG/JPEG 后重新提交，或将报告转换为 PDF。"
+                    ) from exc
                 image_paths.append(str(target))
     except BadZipFile as exc:
         raise ValueError("docx 文件结构损坏，无法提取图片。") from exc
@@ -208,6 +219,9 @@ def extract_docx_report(docx_path: Path | str, image_output_dir: Path | str) -> 
 
 
 def extract_report(report_path: Path | str, image_output_dir: Path | str) -> ParsedReport:
+    if Path(report_path).suffix.lower() == ".doc":
+        with _converted_doc_to_docx(Path(report_path)) as converted:
+            return extract_docx_report(converted, image_output_dir)
     text = parse_report_text(report_path)
     image_paths = [Path(path) for path in extract_report_images(report_path, image_output_dir)]
     return ParsedReport(text=text, image_paths=image_paths)
@@ -226,9 +240,17 @@ class _ConvertedDocContext:
 
         self._temp_dir = tempfile.TemporaryDirectory(prefix="aigrader_doc_convert_")
         tmp_dir = Path(self._temp_dir.name)
+        try:
+            return self._convert(converter, tmp_dir)
+        except Exception:
+            self._temp_dir.cleanup()
+            raise
+
+    def _convert(self, converter: str, tmp_dir: Path) -> Path:
         completed = subprocess.run(
             [
                 converter,
+                f"-env:UserInstallation={(tmp_dir / 'profile').as_uri()}",
                 "--headless",
                 "--nologo",
                 "--nofirststartwizard",
@@ -240,6 +262,9 @@ class _ConvertedDocContext:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             timeout=120,
             check=False,
         )

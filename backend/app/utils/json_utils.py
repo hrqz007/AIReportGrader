@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -11,26 +12,26 @@ def extract_json_from_text(text: str) -> dict | None:
         return None
 
     try:
-        parsed = json.loads(content)
+        parsed = _strict_json_loads(content)
         return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
+    except ValueError:
         pass
 
     code_block = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, flags=re.DOTALL | re.IGNORECASE)
     if code_block:
         try:
-            parsed = json.loads(code_block.group(1).strip())
+            parsed = _strict_json_loads(code_block.group(1).strip())
             return parsed if isinstance(parsed, dict) else None
-        except json.JSONDecodeError:
+        except ValueError:
             pass
 
     candidate = _find_first_json_object(content)
     if not candidate:
         return None
     try:
-        parsed = json.loads(candidate)
+        parsed = _strict_json_loads(candidate)
         return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
+    except ValueError:
         return None
 
 
@@ -38,65 +39,58 @@ def validate_and_normalize_ai_score(ai_result: dict, rubric_items: list[dict]) -
     if not isinstance(ai_result, dict):
         raise ValueError("AI 评分结果必须是 JSON 对象。")
 
-    returned_scores = ai_result.get("rubric_scores") or []
-    if not isinstance(returned_scores, list):
-        returned_scores = []
-
+    returned_scores = ai_result.get("rubric_scores")
+    if not rubric_items or not isinstance(returned_scores, list) or not returned_scores:
+        raise ValueError("AI 未返回完整的评分项列表。")
+    expected_ids = {positive_item_id(item.get("id")) for item in rubric_items}
+    if len(expected_ids) != len(rubric_items):
+        raise ValueError("评分标准包含重复评分项。")
     by_id: dict[int, dict] = {}
-    by_name: dict[str, dict] = {}
     for item in returned_scores:
         if not isinstance(item, dict):
-            continue
-        try:
-            by_id[int(item.get("rubric_item_id"))] = item
-        except (TypeError, ValueError):
-            pass
-        name = str(item.get("item_name") or "").strip()
-        if name:
-            by_name[name] = item
+            raise ValueError("AI 评分项必须是 JSON 对象。")
+        item_id = positive_item_id(item.get("rubric_item_id"))
+        if item_id not in expected_ids or item_id in by_id:
+            raise ValueError("AI 返回了重复或不属于本次评分标准的评分项。")
+        by_id[item_id] = item
+    if set(by_id) != expected_ids:
+        raise ValueError("AI 返回的评分项不完整，不能保存为初评完成。")
 
     normalized_scores: list[dict] = []
     total = 0.0
     for rubric in rubric_items:
         rubric_id = int(rubric["id"])
         item_name = str(rubric.get("item_name") or "")
-        max_score = _to_float(rubric.get("max_score"), 0.0)
+        max_score = finite_number(rubric.get("max_score"), "评分项满分")
+        if max_score < 0:
+            raise ValueError("评分项满分不能小于 0。")
         requires_review = bool(int(rubric.get("requires_review") or 0))
-        returned = by_id.get(rubric_id) or by_name.get(item_name)
-
-        if returned is None:
-            score = {
-                "rubric_item_id": rubric_id,
-                "item_name": item_name,
-                "max_score": max_score,
-                "ai_score": 0.0,
-                "deduction_reason": "AI 未返回该评分项，需教师复核。",
-                "evidence": [{"type": "text", "source": "评分标准", "content": "该评分项缺失。"}],
-                "suggestion": "请教师人工检查该评分项。",
-                "confidence": "低",
-                "need_teacher_review": True,
-            }
-        else:
-            raw_score = returned.get("ai_score")
-            score_value = _to_float(raw_score, 0.0)
-            score_value = max(0.0, min(score_value, max_score))
-            confidence = str(returned.get("confidence") or "低").strip()
-            if confidence not in {"高", "中", "低"}:
-                confidence = "低"
-            score = {
-                "rubric_item_id": rubric_id,
-                "item_name": item_name,
-                "max_score": max_score,
-                "ai_score": round(score_value, 2),
-                "deduction_reason": str(returned.get("deduction_reason") or "未说明扣分原因，需教师复核。"),
-                "evidence": returned.get("evidence") if isinstance(returned.get("evidence"), list) else [],
-                "suggestion": str(returned.get("suggestion") or ""),
-                "confidence": confidence,
-                "need_teacher_review": bool(returned.get("need_teacher_review")) or requires_review,
-            }
+        returned = by_id[rubric_id]
+        score_value = finite_number(returned.get("ai_score"), "AI 建议分")
+        if not 0 <= score_value <= max_score:
+            raise ValueError(f"{item_name}：AI 建议分必须在 0 到 {max_score} 之间。")
+        confidence = str(returned.get("confidence") or "低").strip()
+        if confidence not in {"高", "中", "低"}:
+            confidence = "低"
+        reason = str(returned.get("deduction_reason") or "").strip()
+        score = {
+            "rubric_item_id": rubric_id,
+            "item_name": item_name,
+            "max_score": max_score,
+            "ai_score": score_value,
+            "deduction_reason": reason or "未说明扣分原因，需教师复核。",
+            "evidence": returned.get("evidence") if isinstance(returned.get("evidence"), list) else [],
+            "suggestion": str(returned.get("suggestion") or ""),
+            "confidence": confidence,
+            "need_teacher_review": (
+                returned.get("need_teacher_review") is not False
+                or requires_review or confidence == "低" or not reason
+            ),
+        }
 
         total += float(score["ai_score"])
         normalized_scores.append(score)
+    finite_number(total, "AI 建议总分")
 
     common_error_tags = ai_result.get("common_error_tags") or []
     if not isinstance(common_error_tags, list):
@@ -141,8 +135,34 @@ def _find_first_json_object(text: str) -> str | None:
     return None
 
 
-def _to_float(value: Any, default: float = 0.0) -> float:
+def finite_number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label}必须是有限数值。")
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+        number = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"{label}必须是有限数值。") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label}必须是有限数值。")
+    return number
+
+
+def positive_item_id(value: Any) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError("评分项 ID 必须是正整数。")
+    return value
+
+
+def _strict_json_loads(value: str) -> Any:
+    def reject_constant(constant: str) -> None:
+        raise ValueError(f"无效 JSON 数值：{constant}")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict:
+        result = {}
+        for key, item in pairs:
+            if key in result:
+                raise ValueError(f"重复 JSON 字段：{key}")
+            result[key] = item
+        return result
+
+    return json.loads(value, parse_constant=reject_constant, object_pairs_hook=unique_object)

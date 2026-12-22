@@ -175,9 +175,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1
 |---|---|
 | `main` | 当前 V2 稳定源码 |
 | `v2-vue-fastapi-doc-pdf` | V2 独立开发分支 |
-| `v1-streamlit-archive` | 原 Streamlit 版归档分支 |
-| `v2.1.0` | 当前便携版发布标签 |
-| `v1.0-streamlit-archive` | V1 归档标签 |
+| [v2.1.0](https://github.com/hrqz007/AIReportGrader/releases/tag/v2.1.0) | 当前完整便携版，已包含批量上传修复 |
+| [v2.0.1 修复补丁](https://github.com/hrqz007/AIReportGrader/releases/tag/v2.0.1) | 仅供已安装 V2.0.1 的用户更新网页文件 |
 
 ---
 
